@@ -119,7 +119,13 @@ async def lifespan(app: FastAPI):
         await bus.close()
 
 
-app = FastAPI(title="Waypoint - Disruption Concierge", lifespan=lifespan)
+app = FastAPI(
+    title="Waypoint - Disruption Concierge",
+    lifespan=lifespan,
+    docs_url="/docs" if config.IS_DEV else None,
+    redoc_url="/redoc" if config.IS_DEV else None,
+    openapi_url="/openapi.json" if config.IS_DEV else None,
+)
 app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 if travel_agent_app is not None:
     app.mount("/api/travel-agent", travel_agent_app)
@@ -144,7 +150,8 @@ def _combined_openapi():
     return schema
 
 
-app.openapi = _combined_openapi
+if config.IS_DEV:
+    app.openapi = _combined_openapi
 
 
 class OTPRequest(BaseModel):
@@ -484,45 +491,46 @@ def decisions():
         return [decision_dict(d) for d in rows]
 
 
-@app.post("/api/simulate/{scenario_id}")
-async def simulate(scenario_id: str, member: str | None = None):
-    if scenario_id not in SCENARIOS:
-        raise HTTPException(404, "Unknown scenario")
-    with session_scope() as s:
-        event = build_event(s, scenario_id, member)
-    if event is None:
-        raise HTTPException(409, "No active booking of that kind is left on this account. Add a trip or press Reset demo data.")
-    await bus.publish(event)  # goes through Event Hubs when configured
-    return {"published": event["event_id"], "bus": bus.name}
-
-
-class BookingEventIn(BaseModel):
-    booking_id: str
-    type: str
-    delay_hours: float = 0
-    demand_spike: bool = False
-
-
-@app.post("/api/simulate-booking")
-async def simulate_booking(body: BookingEventIn):
-    """Fire a disruption at one specific booking of a trip the member entered."""
-    try:
+if config.IS_DEV:
+    @app.post("/api/simulate/{scenario_id}")
+    async def simulate(scenario_id: str, member: str | None = None):
+        if scenario_id not in SCENARIOS:
+            raise HTTPException(404, "Unknown scenario")
         with session_scope() as s:
-            event = build_booking_event(s, body.booking_id, body.type, body.delay_hours, body.demand_spike)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    await bus.publish(event)
-    return {"published": event["event_id"], "bus": bus.name}
+            event = build_event(s, scenario_id, member)
+        if event is None:
+            raise HTTPException(409, "No active booking of that kind is left on this account. Add a trip or press Reset demo data.")
+        await bus.publish(event)  # goes through Event Hubs when configured
+        return {"published": event["event_id"], "bus": bus.name}
 
 
-@app.post("/api/reset")
-async def reset():
-    with session_scope() as s:
-        seed(s, force=True)
-    chat_agent.reset_sessions()
-    router.reset_router()
-    await hub.broadcast({"type": "reset"})
-    return {"ok": True}
+    class BookingEventIn(BaseModel):
+        booking_id: str
+        type: str
+        delay_hours: float = 0
+        demand_spike: bool = False
+
+
+    @app.post("/api/simulate-booking")
+    async def simulate_booking(body: BookingEventIn):
+        """Fire a disruption at one specific booking of a trip the member entered."""
+        try:
+            with session_scope() as s:
+                event = build_booking_event(s, body.booking_id, body.type, body.delay_hours, body.demand_spike)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        await bus.publish(event)
+        return {"published": event["event_id"], "bus": bus.name}
+
+
+    @app.post("/api/reset")
+    async def reset():
+        with session_scope() as s:
+            seed(s, force=True)
+        chat_agent.reset_sessions()
+        router.reset_router()
+        await hub.broadcast({"type": "reset"})
+        return {"ok": True}
 
 
 def _answer(fn, *args):

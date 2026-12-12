@@ -11,6 +11,11 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 
+# --- Environment ----------------------------------------------------------
+APP_ENV = (os.getenv("APP_ENV") or "production").strip().lower() or "production"
+IS_DEV = APP_ENV == "development"
+IS_PROD = not IS_DEV
+
 # --- Database -------------------------------------------------------------
 # Local default: SQLite file. For Azure SQL use (see azure/README.md):
 #   mssql+pyodbc://USER:PASSWORD@SERVER.database.windows.net:1433/waypoint

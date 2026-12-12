@@ -5,6 +5,7 @@ Every number in a database reply comes straight from the database and cannot be 
 Live train and flight schedules are queried from live providers.
 """
 import re
+from typing import Any, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
