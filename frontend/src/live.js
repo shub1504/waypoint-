@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { get } from "./api.js";
 
-/** One WebSocket, plus the data every tab reads. Reconnects by itself. */
-export function useLive(onNewDecision) {
+/** One WebSocket, plus the data every tab reads. Reconnects by itself when enabled. */
+export function useLive(onNewDecision, enabled = true, scopeKey = "") {
   const [decisions, setDecisions] = useState([]);
   const [events, setEvents] = useState([]);
   const [trips, setTrips] = useState([]);
@@ -24,6 +24,16 @@ export function useLive(onNewDecision) {
   const loadMembers = useCallback(() => get("/api/members").then(setMembers).catch(() => {}), []);
 
   useEffect(() => {
+    if (!enabled) {
+      known.current = new Set();
+      setDecisions([]);
+      setEvents([]);
+      setTrips([]);
+      setMembers([]);
+      setConnected(false);
+      return;
+    }
+
     loadTrips(); loadDecisions(); loadMembers();
     let ws, timer, closed = false;
     const open = () => {
@@ -54,7 +64,7 @@ export function useLive(onNewDecision) {
     };
     open();
     return () => { closed = true; clearTimeout(timer); ws && ws.close(); };
-  }, [loadTrips, loadDecisions, loadMembers]);
+  }, [enabled, scopeKey, loadTrips, loadDecisions, loadMembers]);
 
   return { decisions, events, trips, members, setMembers, connected, reloadTrips: loadTrips };
 }

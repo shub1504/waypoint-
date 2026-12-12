@@ -16,14 +16,15 @@ class Base(DeclarativeBase):
 class Member(Base):
     __tablename__ = "members"
     id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    auth_user_id: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
     name: Mapped[str] = mapped_column(String(80))
     email: Mapped[str] = mapped_column(String(120))
     phone: Mapped[str] = mapped_column(String(20))
     home_city: Mapped[str] = mapped_column(String(60))
     budget_level: Mapped[str] = mapped_column(String(10))  # low | medium | high
     alert_channel: Mapped[str] = mapped_column(String(10))  # SMS | Email | Push
-    consent_autorebook: Mapped[bool] = mapped_column(Boolean, default=True)
-    consent_history: Mapped[bool] = mapped_column(Boolean, default=True)
+    consent_autorebook: Mapped[bool] = mapped_column(Boolean, default=False)
+    consent_history: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class Trip(Base):

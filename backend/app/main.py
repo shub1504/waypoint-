@@ -6,21 +6,20 @@ import logging
 import re
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app import agent, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, router, trips as trips_mod
+from app import agent, auth, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, router, trips as trips_mod
 from app.bus import make_bus
 from app.db import engine, init_db, session_scope
 from app.models import Booking, Decision, Member, Payment, Trip
 from app.paypal_client import PayPalError
 from app.scenarios import SCENARIOS, build_booking_event, build_event
 from app.seed import create_member, seed
-from app.otp_testing import generate_otp, verify_otp
 try:
     from travel_agent_langgraph_complete.app.api import app as travel_agent_app
     from travel_agent_langgraph_complete.app.graph import shutdown as shutdown_travel_agent
@@ -93,9 +92,10 @@ async def on_event(payload: dict) -> None:
 async def lifespan(app: FastAPI):
     global travel_agent_ready
     init_db()
-    with session_scope() as s:
-        if seed(s):
-            log.info("Seeded demo data")
+    if config.IS_DEV:
+        with session_scope() as s:
+            if seed(s):
+                log.info("Seeded demo data")
     agent_up = False
     if travel_agent_app is not None:
         try:
@@ -154,41 +154,25 @@ if config.IS_DEV:
     app.openapi = _combined_openapi
 
 
-class OTPRequest(BaseModel):
-    email: str = Field(min_length=5, max_length=254)
-
-
-class OTPVerify(BaseModel):
-    email: str = Field(min_length=5, max_length=254)
-    otp: str = Field(pattern=r"^\d{6}$")
-
-
-@app.post("/api/auth/request-otp")
-def request_otp(body: OTPRequest):
-    email = body.email.strip().lower()
-
-    if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
-        raise HTTPException(status_code=400, detail="Enter a valid email address")
-
-    generate_otp(email)
+@app.get("/api/auth/config")
+def auth_config():
     return {
-        "ok": True,
-        "message": "Testing OTP generated. Check the backend terminal."
+        "dev_mode": config.IS_DEV,
+        "supabase_configured": config.USE_SUPABASE,
     }
 
 
-@app.post("/api/auth/verify-otp")
-def verify_otp_route(body: OTPVerify):
-    email = body.email.strip().lower()
-
-    if verify_otp(email, body.otp):
-        return {
-            "ok": True,
-            "verified": True,
-            "message": "OTP verified successfully"
-        }
-
-    raise HTTPException(status_code=400, detail="Invalid or expired OTP")
+@app.get("/api/auth/me")
+def auth_me(
+    authorization: str | None = Header(default=None),
+    x_dev_member_id: str | None = Header(default=None),
+):
+    with session_scope() as s:
+        m, created = auth.resolve_member_from_headers(s, authorization, x_dev_member_id)
+        out = member_dict(m)
+        out["is_new"] = created
+        out["dev_mode"] = config.IS_DEV
+        return out
 
 
 @app.get("/api/health")
@@ -635,38 +619,54 @@ class SwitchIn(BaseModel):
 
 
 @app.get("/api/members")
-def members():
+def members(
+    authorization: str | None = Header(default=None),
+    x_dev_member_id: str | None = Header(default=None),
+):
+    token = auth.extract_bearer_token(authorization)
     with session_scope() as s:
-        return [member_dict(m) for m in s.scalars(select(Member).order_by(Member.id)).all()]
+        if config.IS_PROD or token:
+            m, _ = auth.resolve_member_from_headers(s, authorization, x_dev_member_id)
+            return [member_dict(m)]
+        rows = s.scalars(
+            select(Member).where(Member.auth_user_id.is_(None)).order_by(Member.id)
+        ).all()
+        return [member_dict(m) for m in rows]
 
 
-class MemberCreate(BaseModel):
-    name: str
-    email: str
-    phone: str = ""
-    home_city: str = "Delhi"
-    budget_level: str = "medium"
-    alert_channel: str = "Push"
+if config.IS_DEV:
+    class MemberCreate(BaseModel):
+        name: str
+        email: str
+        phone: str = ""
+        home_city: str = "Delhi"
+        budget_level: str = "medium"
+        alert_channel: str = "Push"
 
 
-@app.post("/api/members")
-async def add_member(body: MemberCreate):
-    if not body.name.strip() or not body.email.strip():
-        raise HTTPException(400, "Name and email are required")
-    if body.budget_level not in ("low", "medium", "high"):
-        raise HTTPException(400, "budget_level must be low, medium or high")
-    if body.alert_channel not in ("SMS", "Email", "Push"):
-        raise HTTPException(400, "alert_channel must be SMS, Email or Push")
-    with session_scope() as s:
-        m = create_member(s, body.name.strip(), body.email.strip(), body.phone.strip(),
-                          body.home_city.strip() or "Delhi", body.budget_level, body.alert_channel)
-        out = member_dict(m)
-    await hub.broadcast({"type": "member_added", "data": out})
-    return out
+    @app.post("/api/members")
+    async def add_member(body: MemberCreate):
+        if not body.name.strip() or not body.email.strip():
+            raise HTTPException(400, "Name and email are required")
+        if body.budget_level not in ("low", "medium", "high"):
+            raise HTTPException(400, "budget_level must be low, medium or high")
+        if body.alert_channel not in ("SMS", "Email", "Push"):
+            raise HTTPException(400, "alert_channel must be SMS, Email or Push")
+        with session_scope() as s:
+            m = create_member(s, body.name.strip(), body.email.strip(), body.phone.strip(),
+                              body.home_city.strip() or "Delhi", body.budget_level, body.alert_channel)
+            out = member_dict(m)
+        await hub.broadcast({"type": "member_added", "data": out})
+        return out
 
 
 @app.patch("/api/members/{member_id}")
-async def update_member(member_id: str, body: MemberUpdate):
+async def update_member(
+    member_id: str,
+    body: MemberUpdate,
+    authorization: str | None = Header(default=None),
+    x_dev_member_id: str | None = Header(default=None),
+):
     if body.budget_level not in (None, "low", "medium", "high"):
         raise HTTPException(400, "budget_level must be low, medium or high")
     if body.alert_channel not in (None, "SMS", "Email", "Push"):
@@ -677,10 +677,17 @@ async def update_member(member_id: str, body: MemberUpdate):
             raise HTTPException(400, f"{f} cannot be empty")
         if v is not None:
             setattr(body, f, v.strip())
+    token = auth.extract_bearer_token(authorization)
     with session_scope() as s:
-        m = s.get(Member, member_id)
-        if m is None:
-            raise HTTPException(404, "Unknown member")
+        current, _ = auth.resolve_member_from_headers(s, authorization, x_dev_member_id)
+        if config.IS_PROD or token:
+            if member_id != current.id:
+                raise HTTPException(404, "Unknown member")
+            m = current
+        else:
+            m = s.get(Member, member_id)
+            if m is None or m.auth_user_id is not None:
+                raise HTTPException(404, "Unknown member")
         for k, v in body.model_dump(exclude_none=True).items():
             setattr(m, k, v)
         out = member_dict(m)
