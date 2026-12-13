@@ -1,4 +1,6 @@
 from contextlib import contextmanager
+import re
+from urllib.parse import quote, unquote
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
@@ -17,6 +19,7 @@ APP_TABLES = (
     "payment_refunds",
     "vault_tokens",
     "vault_setups",
+    "chat_threads",
 )
 
 
@@ -27,6 +30,22 @@ def normalize_database_url(url: str) -> str:
         u = "postgresql+psycopg://" + u[len("postgres://"):]
     elif u.startswith("postgresql://"):
         u = "postgresql+psycopg://" + u[len("postgresql://"):]
+
+    if u.startswith("postgresql+psycopg://"):
+        # Safely URL-encode unencoded special characters (like '@') in the DB password.
+        scheme, rest = u.split("://", 1)
+        if "/" in rest:
+            authority, tail = rest.split("/", 1)
+            tail = "/" + tail
+        else:
+            authority, tail = rest, ""
+        if "@" in authority:
+            userinfo, hostport = authority.rsplit("@", 1)
+            if ":" in userinfo:
+                user, pwd = userinfo.split(":", 1)
+                if re.search(r"[@#?/\s:]", pwd):
+                    pwd = quote(unquote(pwd), safe="")
+                    u = f"{scheme}://{user}:{pwd}@{hostport}{tail}"
 
     if u.startswith("postgresql+psycopg://") and "sslmode=" not in u:
         if "localhost" not in u and "127.0.0.1" not in u:

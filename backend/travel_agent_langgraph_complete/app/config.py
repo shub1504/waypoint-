@@ -8,6 +8,8 @@ _local_env = {**_backend_env, **dotenv_values(Path(__file__).resolve().parents[1
 APP_ENV = (os.getenv("APP_ENV") or _local_env.get("APP_ENV") or "production").strip().lower() or "production"
 IS_DEV = APP_ENV == "development"
 IS_PROD = not IS_DEV
+_raw_cors = os.getenv("CORS_ORIGINS") or _local_env.get("CORS_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
+CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip() and o.strip() != "*"]
 
 MODEL_NAME = os.getenv("MODEL_NAME") or os.getenv("GEMINI_MODEL") or _local_env.get("MODEL_NAME") or _local_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or _local_env.get("GOOGLE_API_KEY") or _local_env.get("GEMINI_API_KEY")

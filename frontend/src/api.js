@@ -1,11 +1,18 @@
 export const inr = (n) => (n == null ? "–" : "₹" + Math.round(n).toLocaleString("en-IN"));
 
 let _headerProvider = () => ({});
+let _wsAuthProvider = () => null;
 export function setAuthHeaderProvider(fn) {
   _headerProvider = typeof fn === "function" ? fn : () => ({});
 }
+export function setWsAuthProvider(fn) {
+  _wsAuthProvider = typeof fn === "function" ? fn : () => null;
+}
 export function authHeaders() {
   return _headerProvider() || {};
+}
+export function wsAuthPayload() {
+  return _wsAuthProvider();
 }
 
 export async function api(path, opts = {}) {

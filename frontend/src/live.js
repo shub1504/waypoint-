@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { get } from "./api.js";
+import { get, wsAuthPayload } from "./api.js";
 
 /** One WebSocket, plus the data every tab reads. Reconnects by itself when enabled. */
 export function useLive(onNewDecision, enabled = true, scopeKey = "") {
@@ -37,14 +37,23 @@ export function useLive(onNewDecision, enabled = true, scopeKey = "") {
     loadTrips(); loadDecisions(); loadMembers();
     let ws, timer, closed = false;
     const open = () => {
+      // Authenticate via first WebSocket frame rather than putting a token in the URL.
       ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
-      ws.onopen = () => { setConnected(true); retry.current = 0; };
+      ws.onopen = () => {
+        const authFrame = wsAuthPayload();
+        if (authFrame) {
+          ws.send(JSON.stringify(authFrame));
+        } else {
+          ws.close();
+        }
+      };
       ws.onclose = () => {
         setConnected(false);
         if (!closed) timer = setTimeout(open, Math.min(5000, 500 * 2 ** retry.current++));
       };
       ws.onmessage = (m) => {
         const msg = JSON.parse(m.data);
+        if (msg.type === "auth_ok") { setConnected(true); retry.current = 0; return; }
         if (msg.type === "event") setEvents((e) => [{ ...msg.data, seen: Date.now() }, ...e].slice(0, 8));
         if (msg.type === "decision") {
           const d = msg.data;

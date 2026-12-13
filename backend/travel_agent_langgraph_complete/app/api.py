@@ -3,15 +3,34 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from .config import IS_DEV
+from .config import CORS_ORIGINS, IS_DEV
 from .graph import shutdown, startup
+
+try:
+    from app import auth as wp_auth
+    from app.db import session_scope as wp_session_scope
+    from app.models import ChatThread as WpChatThread
+except ImportError:
+    wp_auth = None
+    wp_session_scope = None
+    WpChatThread = None
+
+
+def _require_member_id(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_dev_member_id: str | None = Header(default=None),
+) -> str:
+    if wp_auth is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return wp_auth.current_member_id(request, authorization, x_dev_member_id)
 
 
 class ChatRequest(BaseModel):
@@ -41,13 +60,14 @@ app = FastAPI(
     docs_url="/docs" if IS_DEV else None,
     redoc_url="/redoc" if IS_DEV else None,
     openapi_url="/openapi.json" if IS_DEV else None,
+    dependencies=[Depends(_require_member_id)],
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["POST", "GET"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "X-Dev-Member-Id"],
 )
 
 
@@ -84,7 +104,10 @@ async def _stream(thread_id: str, input_data: Any) -> AsyncIterator[str]:
 
 
 @app.post("/chat")
-async def chat(request: ChatRequest) -> StreamingResponse:
+async def chat(request: ChatRequest, member_id: str = Depends(_require_member_id)) -> StreamingResponse:
+    if wp_auth is not None and wp_session_scope is not None:
+        with wp_session_scope() as s:
+            wp_auth.bind_or_check_thread(s, request.thread_id, member_id)
     return StreamingResponse(
         _stream(
             request.thread_id,
@@ -103,7 +126,10 @@ async def chat(request: ChatRequest) -> StreamingResponse:
 
 
 @app.post("/resume")
-async def resume(request: ResumeRequest) -> StreamingResponse:
+async def resume(request: ResumeRequest, member_id: str = Depends(_require_member_id)) -> StreamingResponse:
+    if wp_auth is not None and wp_session_scope is not None and WpChatThread is not None:
+        with wp_session_scope() as s:
+            wp_auth.require_owned(s, WpChatThread, request.thread_id, member_id, "Unknown thread")
     graph = await startup()
     snapshot = await graph.aget_state(
         {"configurable": {"thread_id": request.thread_id}}
@@ -122,7 +148,10 @@ async def resume(request: ResumeRequest) -> StreamingResponse:
 
 
 @app.get("/state/{thread_id}")
-async def state(thread_id: str) -> dict[str, Any]:
+async def state(thread_id: str, member_id: str = Depends(_require_member_id)) -> dict[str, Any]:
+    if wp_auth is not None and wp_session_scope is not None and WpChatThread is not None:
+        with wp_session_scope() as s:
+            wp_auth.require_owned(s, WpChatThread, thread_id, member_id, "Unknown thread")
     graph = await startup()
     snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
     interrupts = [item.value for task in snapshot.tasks for item in task.interrupts]

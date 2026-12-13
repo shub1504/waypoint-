@@ -6,7 +6,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import StreamingResponse
@@ -16,7 +16,7 @@ from sqlalchemy import select
 from app import agent, auth, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, router, trips as trips_mod
 from app.bus import make_bus
 from app.db import engine, init_db, session_scope
-from app.models import Booking, Decision, Member, Payment, Trip
+from app.models import Booking, Decision, Member, Payment, Trip, VaultSetup
 from app.paypal_client import PayPalError
 from app.scenarios import SCENARIOS, build_booking_event, build_event
 from app.seed import create_member, seed
@@ -33,20 +33,43 @@ logging.basicConfig(level=logging.INFO)
 
 
 class Hub:
-    """Fan-out of live messages to every open browser tab."""
+    """Fan-out of live messages, strictly scoped to each authenticated member."""
 
     def __init__(self) -> None:
-        self.sockets: set[WebSocket] = set()
+        self.sockets: dict[WebSocket, str] = {}
 
-    async def broadcast(self, msg: dict) -> None:
+    def add(self, ws: WebSocket, member_id: str) -> None:
+        self.sockets[ws] = member_id
+
+    def discard(self, ws: WebSocket) -> None:
+        self.sockets.pop(ws, None)
+
+    async def send_to_member(self, member_id: str | None, msg: dict) -> None:
+        if not member_id:
+            return
         dead = []
-        for ws in self.sockets:
+        for ws, owner in list(self.sockets.items()):
+            if owner != member_id:
+                continue
             try:
                 await ws.send_json(msg)
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            self.sockets.discard(ws)
+            self.sockets.pop(ws, None)
+
+    async def broadcast_dev(self, msg: dict) -> None:
+        """Dev-only broadcast for reset/demo member addition."""
+        if not config.IS_DEV:
+            return
+        dead = []
+        for ws in list(self.sockets.keys()):
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.sockets.pop(ws, None)
 
 
 hub = Hub()
@@ -67,9 +90,11 @@ def decision_dict(d: Decision) -> dict:
 
 
 async def on_event(payload: dict) -> None:
-    """Called for every event that comes off the bus."""
+    """Called for every event that comes off the bus (runs without a browser session)."""
     log.info("Event received: %s (%s)", payload.get("event_id"), payload.get("type"))
-    await hub.broadcast({"type": "event", "data": payload})
+    target_mid = payload.get("member_id")
+    if target_mid:
+        await hub.send_to_member(target_mid, {"type": "event", "data": payload})
 
     def work():
         with session_scope() as s:
@@ -84,8 +109,8 @@ async def on_event(payload: dict) -> None:
     if not out:
         log.info("Event %s produced no decision", payload.get("event_id"))
         return
-    await hub.broadcast({"type": "decision", "data": out})
-    await hub.broadcast({"type": "trips_changed"})
+    await hub.send_to_member(out.get("member_id"), {"type": "decision", "data": out})
+    await hub.send_to_member(out.get("member_id"), {"type": "trips_changed"})
 
 
 @asynccontextmanager
@@ -125,6 +150,7 @@ app = FastAPI(
     docs_url="/docs" if config.IS_DEV else None,
     redoc_url="/redoc" if config.IS_DEV else None,
     openapi_url="/openapi.json" if config.IS_DEV else None,
+    dependencies=[Depends(auth.enforce_api_auth)],
 )
 app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 if travel_agent_app is not None:
@@ -164,13 +190,13 @@ def auth_config():
 
 @app.get("/api/auth/me")
 def auth_me(
-    authorization: str | None = Header(default=None),
-    x_dev_member_id: str | None = Header(default=None),
+    request: Request,
+    current_mid: str = Depends(auth.current_member_id),
 ):
     with session_scope() as s:
-        m, created = auth.resolve_member_from_headers(s, authorization, x_dev_member_id)
+        m = auth.require_owned(s, Member, current_mid, current_mid)
         out = member_dict(m)
-        out["is_new"] = created
+        out["is_new"] = bool(getattr(request.state, "auth_created", False))
         out["dev_mode"] = config.IS_DEV
         return out
 
@@ -195,16 +221,17 @@ def rules():
     return dict(prepaid=guardrail.PREPAID_MULT, pay_after=guardrail.PAY_AFTER_MULT, trip_cap=guardrail.TRIP_CAP_MULT)
 
 
-@app.get("/api/scenarios")
-def scenarios():
-    return [{"id": k, "title": v["title"], "slide": v["slide"], "member": v["member"]} for k, v in SCENARIOS.items()]
+if config.IS_DEV:
+    @app.get("/api/scenarios")
+    def scenarios():
+        return [{"id": k, "title": v["title"], "slide": v["slide"], "member": v["member"]} for k, v in SCENARIOS.items()]
 
 
 @app.get("/api/trips")
-def trips():
+def trips(current_mid: str = Depends(auth.current_member_id)):
     with session_scope() as s:
         out = []
-        for t in s.scalars(select(Trip)).all():
+        for t in s.scalars(select(Trip).where(Trip.member_id == current_mid)).all():
             m = s.get(Member, t.member_id)
             bks = s.scalars(select(Booking).where(Booking.trip_id == t.id).order_by(Booking.created_at)).all()
             active = [b for b in bks if b.status == "ACTIVE"]
@@ -235,7 +262,7 @@ class HotelIn(BaseModel):
 
 
 class TripIn(BaseModel):
-    member_id: str
+    member_id: str | None = None
     title: str = ""
     destination: str
     purpose_type: str = Field(pattern="^(temple|business|monument|leisure)$")
@@ -245,14 +272,16 @@ class TripIn(BaseModel):
 
 
 @app.post("/api/trips")
-async def add_trip(body: TripIn):
+async def add_trip(body: TripIn, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:
-            t = trips_mod.create_trip(s, body.member_id, body.model_dump())
+            if body.member_id is not None:
+                auth.require_owned(s, Member, body.member_id, current_mid)
+            t = trips_mod.create_trip(s, current_mid, body.model_dump())
             out = dict(id=t.id, title=t.title, envelope=t.envelope)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    await hub.broadcast({"type": "trips_changed"})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
     return out
 
 
@@ -261,7 +290,7 @@ STATION_CODE_RE = re.compile(r"^[A-Z]{2,5}$")
 
 
 class JourneyBookIn(BaseModel):
-    member_id: str
+    member_id: str | None = None
     train_no: str
     cls: str
     date: str
@@ -320,7 +349,11 @@ def search_journey(
 
 
 @app.post("/api/journey/book")
-async def book_journey(body: JourneyBookIn):
+async def book_journey(body: JourneyBookIn, current_mid: str = Depends(auth.current_member_id)):
+    if body.member_id is not None:
+        with session_scope() as s:
+            auth.require_owned(s, Member, body.member_id, current_mid)
+
     orig = body.from_station.strip().upper()
     dest = body.to_station.strip().upper()
     date_str = body.date.strip()
@@ -371,12 +404,12 @@ async def book_journey(body: JourneyBookIn):
 
     try:
         with session_scope() as s:
-            member = s.get(Member, body.member_id)
-            if member is None:
-                raise HTTPException(400, "Unknown member")
+            if body.member_id is not None:
+                auth.require_owned(s, Member, body.member_id, current_mid)
+            member = auth.require_owned(s, Member, current_mid, current_mid)
 
             # Check saved PayPal before creating any record
-            if not payments.has_saved_paypal(s, body.member_id):
+            if not payments.has_saved_paypal(s, member.id):
                 raise HTTPException(400, "Member has not saved PayPal")
 
             # Duplicate guard: return 409 if active booking with same label already exists
@@ -384,7 +417,7 @@ async def book_journey(body: JourneyBookIn):
                 select(Booking.id)
                 .join(Trip, Trip.id == Booking.trip_id)
                 .where(
-                    Trip.member_id == body.member_id,
+                    Trip.member_id == member.id,
                     Booking.kind == "TRAIN",
                     Booking.status == "ACTIVE",
                     Booking.label == expected_label,
@@ -410,7 +443,7 @@ async def book_journey(body: JourneyBookIn):
                 "hotels": [],
             }
 
-            trip = trips_mod.create_trip(s, body.member_id, trip_data)
+            trip = trips_mod.create_trip(s, member.id, trip_data)
             booking = s.scalar(select(Booking).where(Booking.trip_id == trip.id, Booking.status == "ACTIVE"))
             if booking is None:
                 raise HTTPException(500, "Failed to create booking")
@@ -435,7 +468,7 @@ async def book_journey(body: JourneyBookIn):
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    await hub.broadcast({"type": "trips_changed"})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
     return out
 
 
@@ -452,26 +485,42 @@ def cancel_reasons():
 
 
 @app.post("/api/cancel/preview")
-def cancel_preview(body: CancelIn):
+def cancel_preview(body: CancelIn, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:
+            auth.require_owned(s, Trip, body.trip_id, current_mid)
+            if body.booking_id:
+                b = auth.require_owned(s, Booking, body.booking_id, current_mid)
+                if b.trip_id != body.trip_id:
+                    raise HTTPException(404, "Unknown booking")
             return cancel.plan(s, body.trip_id, body.booking_id, body.reason, body.note)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
 
 @app.post("/api/cancel")
-async def cancel_now(body: CancelIn):
-    out = _answer(cancel.apply, body.trip_id, body.booking_id, body.reason, body.note)
-    await hub.broadcast({"type": "decision", "data": out})
-    await hub.broadcast({"type": "trips_changed"})
+async def cancel_now(body: CancelIn, current_mid: str = Depends(auth.current_member_id)):
+    try:
+        with session_scope() as s:
+            auth.require_owned(s, Trip, body.trip_id, current_mid)
+            if body.booking_id:
+                b = auth.require_owned(s, Booking, body.booking_id, current_mid)
+                if b.trip_id != body.trip_id:
+                    raise HTTPException(404, "Unknown booking")
+            out = decision_dict(cancel.apply(s, body.trip_id, body.booking_id, body.reason, body.note))
+    except (ValueError, IndexError) as e:
+        raise HTTPException(400, str(e))
+    await hub.send_to_member(current_mid, {"type": "decision", "data": out})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
     return out
 
 
 @app.get("/api/decisions")
-def decisions():
+def decisions(current_mid: str = Depends(auth.current_member_id)):
     with session_scope() as s:
-        rows = s.scalars(select(Decision).order_by(Decision.id.desc()).limit(50)).all()
+        rows = s.scalars(
+            select(Decision).where(Decision.member_id == current_mid).order_by(Decision.id.desc()).limit(50)
+        ).all()
         return [decision_dict(d) for d in rows]
 
 
@@ -513,38 +562,42 @@ if config.IS_DEV:
             seed(s, force=True)
         chat_agent.reset_sessions()
         router.reset_router()
-        await hub.broadcast({"type": "reset"})
+        await hub.broadcast_dev({"type": "reset"})
         return {"ok": True}
 
 
-def _answer(fn, *args):
+def _answer(fn, *args, owner_mid: str | None = None, decision_id: int | None = None, booking_id: str | None = None):
     try:
         with session_scope() as s:
+            if owner_mid is not None and decision_id is not None:
+                auth.require_owned(s, Decision, decision_id, owner_mid)
+            if owner_mid is not None and booking_id is not None:
+                auth.require_owned(s, Booking, booking_id, owner_mid)
             return decision_dict(fn(s, *args))
     except (ValueError, IndexError) as e:
         raise HTTPException(400, str(e))
 
 
 @app.post("/api/decisions/{decision_id}/approve")
-async def approve(decision_id: int):
-    out = _answer(agent.approve, decision_id)
-    await hub.broadcast({"type": "decision", "data": out})
-    await hub.broadcast({"type": "trips_changed"})
+async def approve(decision_id: int, current_mid: str = Depends(auth.current_member_id)):
+    out = _answer(agent.approve, decision_id, owner_mid=current_mid, decision_id=decision_id)
+    await hub.send_to_member(current_mid, {"type": "decision", "data": out})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
     return out
 
 
 @app.post("/api/decisions/{decision_id}/decline")
-async def decline(decision_id: int):
-    out = _answer(agent.decline, decision_id)
-    await hub.broadcast({"type": "decision", "data": out})
+async def decline(decision_id: int, current_mid: str = Depends(auth.current_member_id)):
+    out = _answer(agent.decline, decision_id, owner_mid=current_mid, decision_id=decision_id)
+    await hub.send_to_member(current_mid, {"type": "decision", "data": out})
     return out
 
 
 @app.post("/api/decisions/{decision_id}/choose/{option_index}")
-async def choose(decision_id: int, option_index: int):
-    out = _answer(agent.choose, decision_id, option_index)
-    await hub.broadcast({"type": "decision", "data": out})
-    await hub.broadcast({"type": "trips_changed"})
+async def choose(decision_id: int, option_index: int, current_mid: str = Depends(auth.current_member_id)):
+    out = _answer(agent.choose, decision_id, option_index, owner_mid=current_mid, decision_id=decision_id)
+    await hub.send_to_member(current_mid, {"type": "decision", "data": out})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
     return out
 
 
@@ -567,21 +620,30 @@ class MemberUpdate(BaseModel):
 
 
 class ChatIn(BaseModel):
-    member_id: str
+    member_id: str | None = None
     text: str
     history: list[dict] = []
 
 
 class ChatRouteIn(BaseModel):
-    member_id: str
+    member_id: str | None = None
     text: str
     thread_id: str | None = None
     history: list[dict] = []
 
 
 @app.post("/api/chat/route")
-async def chat_route(body: ChatRouteIn):
+async def chat_route(body: ChatRouteIn, current_mid: str = Depends(auth.current_member_id)):
     """Fast routing decision: checks thread interrupts, then classifies intent."""
+    prof = None
+    with session_scope() as s:
+        if body.member_id is not None:
+            auth.require_owned(s, Member, body.member_id, current_mid)
+        if body.thread_id:
+            auth.bind_or_check_thread(s, body.thread_id, current_mid)
+        m = auth.require_owned(s, Member, current_mid, current_mid)
+        prof = member_dict(m)
+
     if body.thread_id and travel_agent_ready:
         try:
             from travel_agent_langgraph_complete.app import graph as tagraph
@@ -599,14 +661,8 @@ async def chat_route(body: ChatRouteIn):
         except Exception as exc:
             log.debug("Thread interrupt check error: %s", exc)
 
-    prof = None
-    with session_scope() as s:
-        m = s.get(Member, body.member_id)
-        if m:
-            prof = member_dict(m)
-
     decision = await router.route_chat_message(
-        member_id=body.member_id,
+        member_id=current_mid,
         text=body.text,
         member_profile=prof,
         history=body.history,
@@ -656,7 +712,7 @@ if config.IS_DEV:
             m = create_member(s, body.name.strip(), body.email.strip(), body.phone.strip(),
                               body.home_city.strip() or "Delhi", body.budget_level, body.alert_channel)
             out = member_dict(m)
-        await hub.broadcast({"type": "member_added", "data": out})
+        await hub.broadcast_dev({"type": "member_added", "data": out})
         return out
 
 
@@ -664,8 +720,7 @@ if config.IS_DEV:
 async def update_member(
     member_id: str,
     body: MemberUpdate,
-    authorization: str | None = Header(default=None),
-    x_dev_member_id: str | None = Header(default=None),
+    current_mid: str = Depends(auth.current_member_id),
 ):
     if body.budget_level not in (None, "low", "medium", "high"):
         raise HTTPException(400, "budget_level must be low, medium or high")
@@ -677,61 +732,52 @@ async def update_member(
             raise HTTPException(400, f"{f} cannot be empty")
         if v is not None:
             setattr(body, f, v.strip())
-    token = auth.extract_bearer_token(authorization)
     with session_scope() as s:
-        current, _ = auth.resolve_member_from_headers(s, authorization, x_dev_member_id)
-        if config.IS_PROD or token:
-            if member_id != current.id:
-                raise HTTPException(404, "Unknown member")
-            m = current
-        else:
-            m = s.get(Member, member_id)
-            if m is None or m.auth_user_id is not None:
-                raise HTTPException(404, "Unknown member")
+        m = auth.require_owned(s, Member, member_id, current_mid)
         for k, v in body.model_dump(exclude_none=True).items():
             setattr(m, k, v)
         out = member_dict(m)
-    await hub.broadcast({"type": "member_changed", "data": out})
+    await hub.send_to_member(current_mid, {"type": "member_changed", "data": out})
     return out
 
 
 @app.get("/api/members/{member_id}/bookings")
-def member_bookings(member_id: str):
+def member_bookings(member_id: str, current_mid: str = Depends(auth.current_member_id)):
     with session_scope() as s:
-        if s.get(Member, member_id) is None:
-            raise HTTPException(404, "Unknown member")
+        auth.require_owned(s, Member, member_id, current_mid)
         return explore.bookings_payload(s, member_id)
 
 
 @app.get("/api/bookings/{booking_id}/options")
-def booking_options(booking_id: str):
-    try:
-        with session_scope() as s:
+def booking_options(booking_id: str, current_mid: str = Depends(auth.current_member_id)):
+    with session_scope() as s:
+        auth.require_owned(s, Booking, booking_id, current_mid)
+        try:
             return explore.options_payload(s, booking_id)
-    except ValueError as e:
-        raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(404, str(e))
 
 
 @app.post("/api/bookings/{booking_id}/switch")
-async def booking_switch(booking_id: str, body: SwitchIn):
-    out = _answer(explore.switch, booking_id, body.label)
-    await hub.broadcast({"type": "decision", "data": out})
-    await hub.broadcast({"type": "trips_changed"})
+async def booking_switch(booking_id: str, body: SwitchIn, current_mid: str = Depends(auth.current_member_id)):
+    out = _answer(explore.switch, booking_id, body.label, owner_mid=current_mid, booking_id=booking_id)
+    await hub.send_to_member(current_mid, {"type": "decision", "data": out})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
     return out
 
 
-async def _process_chat_turn(body: ChatIn) -> dict:
+async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
     with session_scope() as s:
-        m = s.get(Member, body.member_id)
-        if m is None:
-            raise HTTPException(404, "Unknown member")
+        if body.member_id is not None:
+            auth.require_owned(s, Member, body.member_id, current_mid)
+        m = auth.require_owned(s, Member, current_mid, current_mid)
         member_p = member_dict(m)
 
     # 1. Fastpath check (<1ms): greetings, suggestion chips, budget, out-of-scope, explicit train status
     fast = router.is_fastpath(body.text)
     if fast is not None:
         with session_scope() as s:
-            res = chat.reply(s, body.member_id, body.text, history=body.history)
+            res = chat.reply(s, current_mid, body.text, history=body.history)
             return dict(
                 reply=res["reply"],
                 actions=[],
@@ -756,7 +802,7 @@ async def _process_chat_turn(body: ChatIn) -> dict:
 
     if can_fastpath_travel:
         with session_scope() as s:
-            res = chat.reply(s, body.member_id, body.text, history=body.history)
+            res = chat.reply(s, current_mid, body.text, history=body.history)
             if res.get("engine") == "live":
                 return dict(
                     reply=res["reply"],
@@ -767,7 +813,7 @@ async def _process_chat_turn(body: ChatIn) -> dict:
 
     # 3. Router classification for free-form / Hinglish / typos
     route_dec = await router.route_chat_message(
-        member_id=body.member_id,
+        member_id=current_mid,
         text=body.text,
         member_profile=member_p,
         history=body.history,
@@ -779,7 +825,7 @@ async def _process_chat_turn(body: ChatIn) -> dict:
             aug_text = body.text
             if route_dec.origin and route_dec.destination:
                 aug_text = f"from {route_dec.origin} to {route_dec.destination} {route_dec.mode or 'transport'} {route_dec.date or ''}"
-            res = chat.reply(s, body.member_id, aug_text, history=body.history)
+            res = chat.reply(s, current_mid, aug_text, history=body.history)
             return dict(
                 reply=res["reply"],
                 actions=[],
@@ -790,7 +836,7 @@ async def _process_chat_turn(body: ChatIn) -> dict:
     # 5. Full agent for account reasoning, alternatives, or proposals
     if chat_agent.available():
         try:
-            out = await chat_agent.ask(body.member_id, body.text, history=body.history)
+            out = await chat_agent.ask(current_mid, body.text, history=body.history)
             return dict(
                 reply=out["reply"],
                 actions=out.get("actions", []),
@@ -801,7 +847,7 @@ async def _process_chat_turn(body: ChatIn) -> dict:
             log.warning("Agent chat failed, using rules fallback: %s", e)
 
     with session_scope() as s:
-        res = chat.reply(s, body.member_id, body.text, history=body.history)
+        res = chat.reply(s, current_mid, body.text, history=body.history)
         return dict(
             reply=res["reply"],
             actions=[],
@@ -811,18 +857,22 @@ async def _process_chat_turn(body: ChatIn) -> dict:
 
 
 @app.post("/api/chat")
-async def chat_reply(body: ChatIn):
+async def chat_reply(body: ChatIn, current_mid: str = Depends(auth.current_member_id)):
     """Direct fast-path chat response."""
-    return await _process_chat_turn(body)
+    return await _process_chat_turn(body, current_mid)
 
 
 @app.post("/api/chat/stream")
-async def chat_stream(body: ChatIn):
+async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_member_id)):
     """Server-Sent Events streaming chat response for real-time typing UI."""
+    if body.member_id is not None:
+        with session_scope() as s:
+            auth.require_owned(s, Member, body.member_id, current_mid)
+
     async def event_generator():
         yield 'event: progress\ndata: {"name": "Waypoint is thinking..."}\n\n'
         try:
-            out = await _process_chat_turn(body)
+            out = await _process_chat_turn(body, current_mid)
             reply = out.get("reply", "")
             actions = out.get("actions", [])
             engine = out.get("engine", "rules")
@@ -859,10 +909,14 @@ def payment_dict(p: Payment) -> dict:
                 approve_url=p.approve_url if p.status == "CREATED" else None)
 
 
-def _pay(fn, *args):
+def _pay(fn, *args, owner_mid: str | None = None, booking_id: str | None = None, payment_id: int | None = None):
     """Run one payment step. The real reason goes to the server log, never to the browser."""
     try:
         with session_scope() as s:
+            if owner_mid is not None and booking_id is not None:
+                auth.require_owned(s, Booking, booking_id, owner_mid)
+            if owner_mid is not None and payment_id is not None:
+                auth.require_owned(s, Payment, payment_id, owner_mid)
             return payment_dict(fn(s, *args))
     except PayPalError as e:
         log.warning("PayPal step failed: %s", e)
@@ -878,68 +932,89 @@ class PayOrderIn(BaseModel):
 
 
 @app.post("/api/payments/start")
-def pay_start(body: PayStartIn):
-    return _pay(payments.start_payment, body.booking_id)
+def pay_start(body: PayStartIn, current_mid: str = Depends(auth.current_member_id)):
+    return _pay(payments.start_payment, body.booking_id, owner_mid=current_mid, booking_id=body.booking_id)
 
 
 @app.post("/api/payments/authorize-by-order")
-def pay_authorize_by_order(body: PayOrderIn):
+def pay_authorize_by_order(body: PayOrderIn, current_mid: str = Depends(auth.current_member_id)):
     """The PayPal return page only knows the order id (the token in the URL)."""
     with session_scope() as s:
         p = s.scalar(select(Payment).where(Payment.order_id == body.order_id))
         if p is None:
             raise HTTPException(404, "Unknown payment")
+        auth.require_owned(s, Payment, p.id, current_mid)
         pid = p.id
-    return _pay(payments.authorize, pid)
+    return _pay(payments.authorize, pid, owner_mid=current_mid, payment_id=pid)
 
 
 @app.post("/api/payments/{payment_id}/capture")
-def pay_capture(payment_id: int):
-    return _pay(payments.capture, payment_id)
+def pay_capture(payment_id: int, current_mid: str = Depends(auth.current_member_id)):
+    return _pay(payments.capture, payment_id, owner_mid=current_mid, payment_id=payment_id)
 
 
 @app.get("/api/payments/by-booking/{booking_id}")
-def pay_for_booking(booking_id: str):
+def pay_for_booking(booking_id: str, current_mid: str = Depends(auth.current_member_id)):
     with session_scope() as s:
+        auth.require_owned(s, Booking, booking_id, current_mid)
         rows = s.scalars(select(Payment).where(Payment.booking_id == booking_id).order_by(Payment.id)).all()
         return [payment_dict(p) for p in rows]
 
+
 @app.post("/api/members/{member_id}/paypal/setup")
-def paypal_setup(member_id: str):
+def paypal_setup(member_id: str, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:
+            auth.require_owned(s, Member, member_id, current_mid)
             return payments.start_vault_setup(s, member_id)
     except PayPalError as e:
         log.warning("PayPal setup failed: %s", e)
         raise HTTPException(400, "Could not start PayPal setup. Please try again.")
+
 
 class PaySetupDoneIn(BaseModel):
     setup_id: str = Field(min_length=8, max_length=40, pattern=r"^[A-Za-z0-9\-]+$")
 
 
 @app.post("/api/members/{member_id}/paypal/complete")
-def paypal_complete(member_id: str, body: PaySetupDoneIn):
+def paypal_complete(member_id: str, body: PaySetupDoneIn, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:
+            auth.require_owned(s, Member, member_id, current_mid)
+            auth.require_owned(s, VaultSetup, body.setup_id, current_mid)
             return payments.complete_vault_setup(s, member_id, body.setup_id)
     except PayPalError as e:
         log.warning("PayPal complete failed: %s", e)
         raise HTTPException(400, "Could not save PayPal. Please try again.")
 
+
 @app.get("/api/members/{member_id}/paypal")
-def paypal_status(member_id: str):
+def paypal_status(member_id: str, current_mid: str = Depends(auth.current_member_id)):
     """Is PayPal saved for this member? Never returns the token itself."""
     with session_scope() as s:
-        if s.get(Member, member_id) is None:
-            raise HTTPException(404, "Unknown member")
+        auth.require_owned(s, Member, member_id, current_mid)
         return {"saved": payments.has_saved_paypal(s, member_id)}
+
 
 @app.websocket("/ws")
 async def ws(websocket: WebSocket):
+    if not auth.is_allowed_ws_origin(websocket.headers.get("origin")):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
-    hub.sockets.add(websocket)
+    try:
+        frame = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        member_id = auth.authenticate_ws_frame(frame)
+    except Exception:
+        await websocket.close(code=1008)
+        return
+
+    hub.add(websocket, member_id)
+    await websocket.send_json({"type": "auth_ok", "member_id": member_id})
     try:
         while True:
             await websocket.receive_text()  # keep-alive; the UI never needs to send
     except WebSocketDisconnect:
-        hub.sockets.discard(websocket)
+        hub.discard(websocket)
+    except Exception:
+        hub.discard(websocket)
