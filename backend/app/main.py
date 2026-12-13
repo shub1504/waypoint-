@@ -539,6 +539,131 @@ async def book_journey(body: JourneyBookIn, current_mid: str = Depends(auth.curr
     return out
 
 
+class FlightBookIn(BaseModel):
+    member_id: str | None = Field(default=None, max_length=20)
+    flight_no: str = Field(min_length=1, max_length=30)
+    date: str = Field(min_length=8, max_length=20)
+    from_station: str = Field(alias="from", min_length=2, max_length=10)
+    to_station: str = Field(alias="to", min_length=2, max_length=10)
+    budget: float = Field(gt=0, le=1_000_000)
+    confirm_over_budget: bool = False
+
+    model_config = {
+        "populate_by_name": True,
+        "extra": "ignore",
+    }
+
+
+@app.post("/api/journey/book-flight", dependencies=[Depends(ratelimit.rate_limit("journey_book", 10, 60))])
+async def book_flight_journey(body: FlightBookIn, current_mid: str = Depends(auth.current_member_id)):
+    if body.member_id is not None:
+        with session_scope() as s:
+            auth.require_owned(s, Member, body.member_id, current_mid)
+
+    orig = body.from_station.strip().upper()
+    dest = body.to_station.strip().upper()
+    date_str = body.date.strip()
+    flight_no = str(body.flight_no).strip()
+
+    if not STATION_CODE_RE.match(orig) or not STATION_CODE_RE.match(dest):
+        raise HTTPException(400, "Airport codes must be 2 to 5 letters (e.g. DEL, BOM)")
+    if orig == dest:
+        raise HTTPException(400, "Origin and destination airports cannot be the same")
+
+    try:
+        journey_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(400, "Invalid date format. Expected YYYY-MM-DD")
+
+    if journey_date < datetime.now().date():
+        raise HTTPException(400, "Journey date must be today or later")
+
+    # Verification: recompute fare on the server; NEVER trust client-sent fare
+    flights_for_booking = journey.get_flights_for_booking(orig, dest, date_str)
+    matched = next((f for f in flights_for_booking if str(f.get("flight_no", "")).strip() == flight_no), None)
+    if matched is None:
+        raise HTTPException(400, f"Flight {flight_no} not found for route {orig} to {dest} on {date_str}")
+
+    fare = float(matched["fare"])
+    if fare > body.budget and not body.confirm_over_budget:
+        raise HTTPException(409, "This fare is over your budget. Please confirm to continue.")
+
+    orig_name = journey.AIRPORT_NAMES.get(orig, orig)
+    dest_name = journey.AIRPORT_NAMES.get(dest, dest)
+    trip_title = f"{orig_name} to {dest_name} on {date_str}"
+    flight_name = matched.get("name") or f"Flight {flight_no}"
+    booking_name = f"{flight_name} {date_str}"
+    expected_label = f"{booking_name} {trips_mod._place(orig)}\u2192{trips_mod._place(dest)}"
+
+    try:
+        with session_scope() as s:
+            if body.member_id is not None:
+                auth.require_owned(s, Member, body.member_id, current_mid)
+            member = auth.require_owned(s, Member, current_mid, current_mid)
+
+            if not payments.has_saved_paypal(s, member.id):
+                raise HTTPException(400, "Member has not saved PayPal")
+
+            existing = s.scalar(
+                select(Booking.id)
+                .join(Trip, Trip.id == Booking.trip_id)
+                .where(
+                    Trip.member_id == member.id,
+                    Booking.kind == "FLIGHT",
+                    Booking.status == "ACTIVE",
+                    Booking.label == expected_label,
+                )
+            )
+            if existing:
+                raise HTTPException(409, "You already booked this flight")
+
+            trip_data = {
+                "destination": dest,
+                "title": trip_title,
+                "purpose_type": "leisure",
+                "purpose_place": dest_name,
+                "transports": [
+                    {
+                        "kind": "FLIGHT",
+                        "origin": orig,
+                        "destination": dest,
+                        "name": booking_name,
+                        "price": fare,
+                    }
+                ],
+                "hotels": [],
+            }
+
+            trip = trips_mod.create_trip(s, member.id, trip_data)
+            booking = s.scalar(select(Booking).where(Booking.trip_id == trip.id, Booking.status == "ACTIVE"))
+            if booking is None:
+                raise HTTPException(500, "Failed to create booking")
+
+            try:
+                payment = payments.charge_saved(s, booking.id)
+                if payment.status != "CAPTURED":
+                    raise PayPalError(f"Unexpected payment status: {payment.status}")
+            except PayPalError as e:
+                log.warning("PayPal charge for flight booking %s failed: %s", booking.id, e)
+                s.rollback()
+                raise HTTPException(400, "The PayPal payment could not be completed, so nothing was changed")
+
+            out = {
+                "ok": True,
+                "trip_id": trip.id,
+                "booking_id": booking.id,
+                "amount": booking.amount,
+                "payment_id": payment.id,
+                "payment_status": payment.status,
+                "label": booking.label,
+            }
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
+    return out
+
+
 class CancelIn(BaseModel):
     trip_id: str = Field(min_length=1, max_length=30)
     booking_id: str | None = Field(default=None, max_length=30)  # None = the whole trip

@@ -833,6 +833,25 @@ def get_trains_for_booking(origin: str, destination: str, date_str: str) -> List
     return sim_trains
 
 
+def get_flights_for_booking(origin: str, destination: str, date_str: str) -> List[Dict[str, Any]]:
+    """Retrieve flight options for server-side fare verification (live merged with deterministic sim)."""
+    sim_flights = simulate_flights(origin, destination, date_str, budget=1_000_000.0).get("flights", [])
+    try:
+        live_res = fetch_live_flights(origin, destination, date_str, budget=1_000_000.0)
+        if live_res.get("is_live"):
+            live_flights = live_res.get("flights", [])
+            if live_flights:
+                live_ids = {f["flight_no"] for f in live_flights if f.get("flight_no")}
+                merged = list(live_flights)
+                for f in sim_flights:
+                    if f.get("flight_no") not in live_ids:
+                        merged.append(f)
+                return merged
+    except Exception:
+        pass
+    return sim_flights
+
+
 def search_journey(origin: str, destination: str, date_str: str, budget: float, mode: str = "train", limit: int | None = None) -> Dict[str, Any]:
     """Top-level journey search.
     Supports real-time RailRadar train schedules and live HasData flights,
