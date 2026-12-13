@@ -17,10 +17,10 @@ SUGGESTIONS = ["How much budget is left?", "What is my auto-rebook limit?", "Why
 INTENTS = {
     "out_of_scope": ("poem", "poetry", "write code", "python", "javascript", "essay", "recipe", "math", "sing a song"),
     "planning": ("ghumne", "suggest", "kuch suggest", "koi bhi trip", "trip plan", "plan a trip", "itinerary", "vacation"),
+    "bookings": ("my booking", "my bookings", "meri booking", "meri bookings", "active booking", "show booking", "show my booking"),
     "budget": ("budget", "spent", "left", "kitna", "bacha", "envelope", "pool", "paisa", "paise"),
     "limit": ("limit", "ceiling", "cap", "maximum"),
     "why": ("why", "kyun", "kyu", "reason", "explain", "samjha", "kaise"),
-    "bookings": ("my booking", "my bookings", "active booking", "show booking", "show my booking"),
     "settings": ("consent", "permission", "setting", "auto", "alert", "channel", "preference"),
     "train_status": ("is late", "late?", "running late", "running status", "train status"),
     "live_flight": ("flight", "airline", "fly", "flihgt", "plane"),
@@ -204,15 +204,6 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
         delay_min = res.get("delay_min", 0)
         station = res.get("current_station", "In transit")
         t_name = res.get("train_name") or f"Train {train_num}"
-        if reply_lang == "hi-IN":
-            delay_hi = "time पर चल रही है, कोई delay नहीं है" if delay_min == 0 else f"{delay_min} min delay से चल रही है"
-            rep = f"Train {train_num} ({t_name}) {delay_hi}। अभी {station} station के पास है।"
-            return dict(reply=rep, suggestions=SUGGESTIONS, engine="live", already_localized=True)
-        if reply_lang == "hi-en":
-            delay_hn = "time par chal rahi hai, koi delay nahi hai" if delay_min == 0 else f"{delay_min} min delay se chal rahi hai"
-            rep = f"Train {train_num} ({t_name}) {delay_hn}. Abhi {station} station ke paas hai."
-            return dict(reply=rep, suggestions=SUGGESTIONS, engine="live", already_localized=True)
-
         status = res.get("status", "running")
         delay_text = "running on time" if delay_min == 0 else f"running late by {delay_min} min"
         rep = f"Train {train_num} ({t_name}) is {delay_text}. Currently near {station} (Status: {status})."
@@ -226,7 +217,6 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
             structured_data={"kind": "train_status", "train_number": train_num, "train_name": t_name, "status": status, "delay_min": delay_min, "current_station": station},
             suggestions=SUGGESTIONS,
             engine="live",
-            already_localized=(reply_lang == "en-IN"),
         )
 
     if intent in ("live_train", "live_flight") or re.search(r"(?:from\s+)?[a-zA-Z\s]+\s+(?:to|se)\s+[a-zA-Z\s]+", text, re.IGNORECASE):
@@ -285,8 +275,9 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
                             "origin": orig,
                             "destination": dest,
                             "date": date_display or date_iso,
+                            "sort_by": "best / lowest fare",
                             "total_count": len(flights),
-                            "flights": flights[:5],
+                            "flights": flights[:8],
                         },
                         suggestions=SUGGESTIONS,
                         engine="live",
@@ -322,8 +313,9 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
                             "origin": orig,
                             "destination": dest,
                             "date": date_display or date_iso,
+                            "sort_by": "earliest departure",
                             "total_count": len(trains),
-                            "trains": trains[:5],
+                            "trains": trains[:8],
                         },
                         suggestions=SUGGESTIONS,
                         engine="live",
@@ -346,11 +338,25 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
 
     if intent == "budget":
         lines = []
+        budget_trips = []
         for t in trips:
             spent = sum(b.amount for b in active if b.trip_id == t.id)
+            rem = max(0.0, (t.envelope or 0.0) - spent)
             pool = f", {_inr(t.pool_credit)} saved in your trip pool" if t.pool_credit else ""
             lines.append(f"{t.title}: {_inr(spent)} committed against an original budget of {_inr(t.envelope)}{pool}.")
-        return dict(reply="\n".join(lines) or "You have no trips yet.", suggestions=SUGGESTIONS, engine="rules")
+            budget_trips.append({
+                "title": t.title,
+                "spent_inr": round(spent),
+                "envelope_inr": round(t.envelope or 0),
+                "remaining_inr": round(rem),
+                "pool_credit_inr": round(t.pool_credit or 0),
+            })
+        return dict(
+            reply="\n".join(lines) or "You have no trips yet.",
+            structured_data={"kind": "budget", "trips": budget_trips},
+            suggestions=SUGGESTIONS,
+            engine="rules",
+        )
 
     if intent == "limit":
         prepaid_mult = guardrail.PREPAID_MULT[member.budget_level]
@@ -423,8 +429,25 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
     if intent == "why":
         d = session.scalar(select(Decision).where(Decision.member_id == member_id).order_by(Decision.id.desc()))
         if d is None:
-            return dict(reply="Nothing has been disrupted yet, so there is nothing to explain.", suggestions=SUGGESTIONS, engine="rules")
-        return dict(reply=f"About '{d.chosen_label or d.kind.lower()}': {d.reasoning}", suggestions=SUGGESTIONS, engine="rules")
+            return dict(
+                reply="Nothing has been disrupted yet, so there is nothing to explain.",
+                structured_data={"kind": "decision", "has_decision": False},
+                suggestions=SUGGESTIONS,
+                engine="rules",
+            )
+        return dict(
+            reply=f"About '{d.chosen_label or d.kind.lower()}': {d.reasoning}",
+            structured_data={
+                "kind": "decision",
+                "has_decision": True,
+                "decision_kind": d.kind.lower(),
+                "chosen_label": d.chosen_label or d.kind.lower(),
+                "chosen_amount_inr": round(d.chosen_amount) if d.chosen_amount is not None else None,
+                "reasoning": d.reasoning,
+            },
+            suggestions=SUGGESTIONS,
+            engine="rules",
+        )
 
     if intent == "bookings":
         include_cost = voice.user_asked_about_cost(text)
@@ -438,6 +461,10 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
                         "origin": b.origin,
                         "destination": b.destination,
                         "amount": b.amount,
+                        "payment_type": "Pay later" if b.payment_type == "PAY_AFTER" else "Prepaid",
+                        "auto_rebook_limit_inr": round(
+                            guardrail.ceiling_for(b.baseline_amount, b.payment_type, member.budget_level) + (t.pool_credit or 0.0)
+                        ),
                         "nights": b.nights,
                         "hotel_area": b.hotel_area,
                     }
@@ -481,6 +508,12 @@ def reply(session: Session, member_id: str, text: str, history: Optional[List[Di
         return dict(
             reply=(f"Auto-rebook is {'ON' if member.consent_autorebook else 'OFF'}, budget comfort is {member.budget_level}, "
                    f"alerts go by {member.alert_channel}. You can change these in Profile > Preferences."),
+            structured_data={
+                "kind": "settings",
+                "auto_rebook": bool(member.consent_autorebook),
+                "budget_level": member.budget_level,
+                "alert_channel": member.alert_channel,
+            },
             suggestions=SUGGESTIONS,
             engine="rules")
 

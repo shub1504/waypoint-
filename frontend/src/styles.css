@@ -3735,3 +3735,35 @@ button.rrow:hover { box-shadow: 0 0 0 2px var(--accent); }
 }
 /* ===== END SUPABASE AUTH SCREEN ===== */
 
+
+/* Dual-output Markdown & mobile-scrollable tables */
+.md-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.md-heading { margin: 4px 0 2px; font-size: 0.95rem; font-weight: 700; color: inherit; }
+.md-list { margin: 2px 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.md-note { font-size: 0.82rem; opacity: 0.8; margin: 2px 0 0; }
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  border-radius: 10px;
+  margin: 4px 0;
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.md-table th, .md-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+}
+.md-table th {
+  font-weight: 600;
+  background: rgba(128, 128, 128, 0.08);
+}
+.md-table tbody tr:last-child td { border-bottom: none; }

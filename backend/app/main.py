@@ -852,29 +852,26 @@ async def _process_chat_turn(body: ChatIn, current_mid: str, *, raw_only: bool =
         return out
     detected_lang = out.get("router_language") or "en-IN"
 
-    if out.get("agent_wrote_final"):
-        reply_text = voice._sanitize_plain_reply(out.get("reply", ""))
-        if not reply_text:
-            reply_text = voice._short_fixed_fallback(detected_lang)
-    elif out.get("already_localized") and not out.get("structured_data"):
-        reply_text = voice._sanitize_plain_reply(out.get("reply", ""))
-        if not reply_text:
-            reply_text = voice._short_fixed_fallback(detected_lang)
+    if out.get("already_localized") and not out.get("structured_data"):
+        display_text = (out.get("reply") or "").strip() or voice._short_fixed_fallback(detected_lang)
+        speech_text = voice._sanitize_speech_text(display_text) or voice._short_fixed_fallback(detected_lang)
     else:
-        structured = out.get("structured_data") or {"text": out.get("reply", "")}
-        reply_text = await voice.write_final_reply(
-            body.text,
-            detected_lang,
-            structured,
+        display_text, speech_text = await voice.write_dual_reply(
+            user_message=body.text,
+            reply_language=detected_lang,
+            structured_data=out.get("structured_data"),
             fallback_text=out.get("reply", ""),
+            agent_display_text=out.get("reply", "") if out.get("agent_wrote_final") else "",
         )
 
-    if voice.looks_like_raw_json(reply_text):
-        reply_text = voice._short_fixed_fallback(detected_lang)
+    if voice.looks_like_raw_json(speech_text):
+        speech_text = voice._short_fixed_fallback(detected_lang)
 
     ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
-    out["reply"] = reply_text
-    out["reply_text"] = reply_text
+    out["display_text"] = display_text
+    out["speech_text"] = speech_text
+    out["reply"] = display_text
+    out["reply_text"] = display_text
     out["language"] = detected_lang
     out["reply_language"] = detected_lang
     log.info(
@@ -987,37 +984,38 @@ async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_memb
             details = raw.get("details")
             engine = raw.get("engine", "rules")
             suggestions = raw.get("suggestions", chat.SUGGESTIONS)
+            sdata = raw.get("structured_data")
 
-            full_parts = []
-            if raw.get("agent_wrote_final") or (raw.get("already_localized") and not raw.get("structured_data")):
-                text_out = voice._sanitize_plain_reply(raw.get("reply", ""))
-                full_parts.append(text_out)
-                ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
-                ttft_logged = True
-                log.info("Stream TTFT | time_to_first_text_ms=%.1f | reply_language=%s", ttft_ms, detected_lang)
-                yield f'event: token\ndata: {{"content": {json.dumps(text_out)}}}\n\n'
+            # Emit deterministic table/cards immediately as soon as data arrives
+            if isinstance(sdata, dict) and sdata.get("kind") in voice._STRUCTURED_KINDS:
+                early_disp = voice.build_structured_display_text(sdata)
+                if early_disp:
+                    yield f'event: display\ndata: {json.dumps({"display_text": early_disp, "details": details})}\n\n'
+
+            if raw.get("already_localized") and not sdata:
+                display_text = (raw.get("reply") or "").strip() or voice._short_fixed_fallback(detected_lang)
+                speech_text = voice._sanitize_speech_text(display_text) or voice._short_fixed_fallback(detected_lang)
             else:
-                structured = raw.get("structured_data") or {"text": raw.get("reply", "")}
-                async for piece in voice.stream_final_reply(
-                    body.text,
-                    detected_lang,
-                    structured,
-                    fallback_text=raw.get("speech_text") or raw.get("reply", ""),
-                ):
-                    if not ttft_logged:
-                        ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
-                        ttft_logged = True
-                        log.info("Stream TTFT | time_to_first_text_ms=%.1f | reply_language=%s", ttft_ms, detected_lang)
-                    full_parts.append(piece)
-                    yield f'event: token\ndata: {{"content": {json.dumps(piece)}}}\n\n'
+                display_text, speech_text = await voice.write_dual_reply(
+                    user_message=body.text,
+                    reply_language=detected_lang,
+                    structured_data=sdata,
+                    fallback_text=raw.get("reply", ""),
+                    agent_display_text=raw.get("reply", "") if raw.get("agent_wrote_final") else "",
+                )
 
-            reply_text = voice._sanitize_plain_reply("".join(full_parts))
-            if not reply_text or voice.looks_like_raw_json(reply_text):
-                reply_text = voice._short_fixed_fallback(detected_lang)
+            if voice.looks_like_raw_json(speech_text):
+                speech_text = voice._short_fixed_fallback(detected_lang)
+
+            ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+            log.info("Stream TTFT | time_to_first_text_ms=%.1f | reply_language=%s", ttft_ms, detected_lang)
+            yield f'event: token\ndata: {{"content": {json.dumps(speech_text)}}}\n\n'
 
             complete_payload = {
-                "reply": reply_text,
-                "reply_text": reply_text,
+                "display_text": display_text,
+                "speech_text": speech_text,
+                "reply": display_text,
+                "reply_text": display_text,
                 "details": details,
                 "actions": actions,
                 "engine": engine,
