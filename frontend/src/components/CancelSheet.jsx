@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { get, inr, post } from "../api.js";
 import { useUI } from "../ui.js";
+import RebookOffer from "./RebookOffer.jsx";
 
 /** Cancel a whole trip (booking = undefined) or one booking. Waypoint acts on the reason you give. */
 export default function CancelSheet({ trip, booking }) {
@@ -10,6 +11,7 @@ export default function CancelSheet({ trip, booking }) {
   const [note, setNote] = useState("");
   const [plan, setPlan] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [rebookOffer, setRebookOffer] = useState(null);
   const body = { trip_id: trip.id, booking_id: booking ? booking.id : null, reason };
   const needsWords = reason === "other" && !note.trim();
 
@@ -24,10 +26,22 @@ export default function CancelSheet({ trip, booking }) {
   const confirm = async () => {
     setBusy(true);
     try {
-      await post("/api/cancel", { ...body, note });
-      ui.closeSheet();
+      const res = await post("/api/cancel", { ...body, note });
+      if (res && res.rebook_offer) {
+        setRebookOffer(res.rebook_offer);
+      } else {
+        ui.closeSheet();
+      }
     } catch (e) { ui.toast(e.message); } finally { setBusy(false); }
   };
+
+  if (rebookOffer) {
+    return (
+      <div className="cancel">
+        <RebookOffer initialOffer={rebookOffer} onDone={() => ui.closeSheet()} />
+      </div>
+    );
+  }
 
   return (
     <div className="cancel">

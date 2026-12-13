@@ -817,8 +817,13 @@ def fetch_live_flights(origin: str, destination: str, date_str: str, budget: flo
 
 def get_trains_for_booking(origin: str, destination: str, date_str: str) -> List[Dict[str, Any]]:
     """Retrieve train options for booking verification on the server.
-    Ensures both live RailRadar trains and simulated trains match reliably."""
+    Ensures live RailRadar trains, default simulated trains, and limit=10 search results all match."""
     sim_trains = simulate_trains(origin, destination, date_str)
+    seen = {t["train_no"] for t in sim_trains}
+    for t in simulate_trains(origin, destination, date_str, limit=10):
+        if t["train_no"] not in seen:
+            sim_trains.append(t)
+            seen.add(t["train_no"])
     try:
         live_trains = fetch_live_trains(origin, destination, date_str)
         if live_trains:
@@ -831,6 +836,25 @@ def get_trains_for_booking(origin: str, destination: str, date_str: str) -> List
     except Exception:
         pass
     return sim_trains
+
+
+def get_flights_for_booking(origin: str, destination: str, date_str: str) -> List[Dict[str, Any]]:
+    """Retrieve flight options for server-side fare verification (live merged with deterministic sim)."""
+    sim_flights = simulate_flights(origin, destination, date_str, budget=1_000_000.0).get("flights", [])
+    try:
+        live_res = fetch_live_flights(origin, destination, date_str, budget=1_000_000.0)
+        if live_res.get("is_live"):
+            live_flights = live_res.get("flights", [])
+            if live_flights:
+                live_ids = {f["flight_no"] for f in live_flights if f.get("flight_no")}
+                merged = list(live_flights)
+                for f in sim_flights:
+                    if f.get("flight_no") not in live_ids:
+                        merged.append(f)
+                return merged
+    except Exception:
+        pass
+    return sim_flights
 
 
 def search_journey(origin: str, destination: str, date_str: str, budget: float, mode: str = "train", limit: int | None = None) -> Dict[str, Any]:

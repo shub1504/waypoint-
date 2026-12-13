@@ -213,25 +213,17 @@ export default function StartJourney({ onDone }) {
         return;
       }
 
-      await post("/api/trips", {
+      const res = await post("/api/journey/book-flight", {
         member_id: ui.memberId,
-        title: `${flight.from_name || flight.from} to ${flight.to_name || flight.to} Flight`,
-        destination: flight.to,
-        purpose_type: "leisure",
-        purpose_place: flight.to_name || flight.to,
-        transports: [
-          {
-            kind: "FLIGHT",
-            origin: flight.from,
-            destination: flight.to,
-            name: `${flight.name} (${results.date})`,
-            price: flight.fare,
-          },
-        ],
-        hotels: [],
+        flight_no: flight.flight_no,
+        date: results.date,
+        from: results.from,
+        to: results.to,
+        budget: Number(results.budget),
+        confirm_over_budget: confirmOverBudget,
       });
 
-      ui.toast("Flight booked and trip added: " + flight.name);
+      ui.toast("Booked and paid: " + res.label);
       if (onDone) onDone();
     } catch (err) {
       ui.toast(err.message);
@@ -804,7 +796,7 @@ export default function StartJourney({ onDone }) {
                             >
                               {bookingBusy && selected?.flight_no === f.flight_no
                                 ? "Booking..."
-                                : "Book Flight (" + inr(f.fare) + ")"}
+                                : "Book & Pay (" + inr(f.fare) + ")"}
                             </button>
                           </div>
                         </div>

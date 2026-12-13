@@ -11,7 +11,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import agent, explore, guardrail, payments, relevance
+from app import agent, backups, explore, guardrail, payments, relevance
 from app.models import Booking, Decision, Member, Trip, utcnow
 from app.paypal_client import PayPalError
 
@@ -134,6 +134,7 @@ def apply(session: Session, trip_id: str, booking_id: str | None, reason: str, n
         if pay_msg:
             d.notification = f"{d.notification} {pay_msg}".strip()
         session.add(d); session.flush()
+        backups.prepare_backup(session, new.id)
         return d
 
     for b in targets:
@@ -167,4 +168,6 @@ def apply(session: Session, trip_id: str, booking_id: str | None, reason: str, n
         chosen_json=json.dumps(detail), options_json=json.dumps(p["items"]), reasoning=reasoning,
         notification=notif, channel=member.alert_channel, latency_ms=0, resolved_at=utcnow())
     session.add(d); session.flush()
+    for b in targets:
+        backups.prepare_backup(session, b.id, force_refresh=True, for_offer=True, decision_id=d.id)
     return d

@@ -115,7 +115,7 @@ def settle_cancellation(session: Session, booking_id: str, refund_inr: float) ->
     return dict(kind="REFUND", usd=float(usd), status=result.get("status", "COMPLETED"),
                 note=f"${usd} refunded to your PayPal (₹{refund_inr:,.0f} at the demo rate).")
    
-def charge_saved(session: Session, booking_id: str) -> Payment:
+def charge_saved(session: Session, booking_id: str, request_key: str | None = None) -> Payment:
     """Charge a prepaid booking to the member's saved PayPal. The amount comes from the booking row only."""
     booking = session.get(Booking, booking_id)
     if booking is None or booking.status != "ACTIVE":
@@ -136,7 +136,7 @@ def charge_saved(session: Session, booking_id: str) -> Payment:
         raise PayPalError("Member has not saved PayPal")
 
     usd = inr_to_usd(booking.amount)
-    key = uuid.uuid4().hex
+    key = request_key or uuid.uuid4().hex
     order = paypal_client.charge_vaulted(token.vault_id, usd, booking.label, request_id=key)
     if order.get("status") != "COMPLETED":
         raise PayPalError(f"Saved-PayPal charge not completed ({order.get('status')})")

@@ -4,6 +4,7 @@ import { useUI } from "../ui.js";
 import { Icon } from "./Icons.jsx";
 import Matrix, { pairCols, pairRows } from "./Matrix.jsx";
 import NewTrip from "./NewTrip.jsx";
+import RebookOffer from "./RebookOffer.jsx";
 import StartJourney from "./StartJourney.jsx";
 import CancelSheet from "./CancelSheet.jsx";
 import Avatar from "./Avatar.jsx";
@@ -171,6 +172,15 @@ function Bookings({ items, kind }) {
     if (trip) ui.openSheet("Cancel booking", <CancelSheet trip={trip} booking={b} />);
   };
 
+  const reopenOffer = async (b) => {
+    try {
+      const offer = await get(`/api/bookings/${b.id}/rebook-offer`);
+      ui.openSheet("Would you like to rebook?", <RebookOffer initialOffer={offer} onDone={() => ui.closeSheet()} />);
+    } catch (e) {
+      ui.toast(e.message);
+    }
+  };
+
   const compare = (b) => {
     const orig = kind === "new" ? b.original : b;
     const cur = kind === "new" ? b : b.replaced_by;
@@ -202,6 +212,7 @@ function Bookings({ items, kind }) {
             <div className="bright">
               <b>{inr(b.amount)}</b>
               {canCompare && <button className="link" onClick={() => compare(b)}><Icon name="table" size={14} /> Compare</button>}
+              {kind === "old" && b.cancelled && !b.replaced_by && <button className="link" onClick={() => reopenOffer(b)}>Rebook option</button>}
               {kind === "new" && <button className="link warnlink" onClick={() => cancelBooking(b)}><Icon name="close" size={14} /> Cancel</button>}
             </div>
           </li>
