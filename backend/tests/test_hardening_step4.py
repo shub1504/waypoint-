@@ -76,10 +76,12 @@ def test_health_minimal_and_security_headers_and_cors(hardened_app):
     assert r.status_code == 200
     assert r.json() == {"ok": True}
     assert "Content-Security-Policy" in r.headers
+    assert "media-src 'self' blob:" in r.headers["Content-Security-Policy"]
     assert "Strict-Transport-Security" in r.headers
     assert r.headers["X-Content-Type-Options"] == "nosniff"
     assert r.headers["X-Frame-Options"] == "DENY"
     assert "camera=()" in r.headers["Permissions-Policy"]
+    assert "microphone=(self)" in r.headers["Permissions-Policy"]
     assert r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
     assert r.headers.get("access-control-allow-origin") == "http://localhost:5173"
 

@@ -49,7 +49,8 @@ pydantic==2.14.4
 pydantic_core==2.50.5
 Pygments==2.21.0
 PyJWT[crypto]>=2.9.0
-pyodbc==5.5.0
+# Optional Azure SQL driver (not needed for SQLite/Postgres; needs unixodbc-dev on Linux):
+# pyodbc==5.5.0
 pytest==9.2.0
 python-dotenv==1.2.4
 python-multipart==0.0.34

@@ -1,15 +1,44 @@
 """Tests for Gnani AI voice endpoints (/api/transcribe, /api/speak) and speech formatting."""
+from datetime import datetime, timedelta, timezone
 import io
 import wave
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app import config, main, voice
-from app.db import init_db, session_scope
+from app import auth, config, db, main, ratelimit, voice
+from app.db import session_scope
+from app.models import Base, Member
 from app.seed import seed
+
+
+def _ec_pair():
+    priv = ec.generate_private_key(ec.SECP256R1())
+    return priv, priv.public_key()
+
+
+def _make_jwt(priv, sub: str, email: str):
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": sub,
+            "email": email,
+            "aud": "authenticated",
+            "iss": "https://demo.supabase.co/auth/v1",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=10)).timestamp()),
+        },
+        priv,
+        algorithm="ES256",
+        headers={"kid": "voice-k1"},
+    )
 
 
 def _make_wav(duration_s: float = 1.0, sample_rate: int = 16000) -> bytes:
@@ -23,20 +52,57 @@ def _make_wav(duration_s: float = 1.0, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-@pytest.fixture(scope="module")
-def _app_client():
-    init_db()
-    with session_scope() as s:
+@pytest.fixture()
+def voice_env(monkeypatch, tmp_path):
+    """Isolated offline production-auth environment independent of .env or APP_ENV."""
+    db_file = tmp_path / "voice_test.db"
+    eng = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(eng)
+    SL = sessionmaker(bind=eng, expire_on_commit=False)
+    monkeypatch.setattr(db, "engine", eng)
+    monkeypatch.setattr(db, "SessionLocal", SL)
+    monkeypatch.setattr(config, "IS_DEV", False)
+    monkeypatch.setattr(config, "IS_PROD", True)
+    monkeypatch.setattr(config, "SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setattr(config, "SUPABASE_ISSUER", "https://demo.supabase.co/auth/v1")
+    monkeypatch.setattr(config, "SUPABASE_JWKS_URL", "https://demo.supabase.co/auth/v1/.well-known/jwks.json")
+    monkeypatch.setattr(config, "SUPABASE_JWT_AUD", "authenticated")
+    monkeypatch.setattr(config, "SUPABASE_JWT_SECRET", "")
+    monkeypatch.setattr(config, "GNANI_API_KEY", "test-gnani-secret-key")
+    monkeypatch.setattr(config, "GNANI_TTS_VOICE", "Shivani")
+    ratelimit.limiter.reset()
+
+    priv, pub = _ec_pair()
+
+    class _Key:
+        key = pub
+
+    class _Client:
+        def get_signing_key_from_jwt(self, _tok):
+            return _Key()
+
+    monkeypatch.setattr(auth, "_jwks_clients", {"https://demo.supabase.co/auth/v1/.well-known/jwks.json": _Client()})
+
+    with SL() as s:
         seed(s)
-    with TestClient(main.app) as c:
-        yield c
+        m1 = s.get(Member, "M001")
+        m1.auth_user_id = "voice-sub-m001"
+        m2 = s.get(Member, "M002")
+        m2.auth_user_id = "voice-sub-m002"
+        s.commit()
+
+    tok_m1 = _make_jwt(priv, "voice-sub-m001", "aarav@example.com")
+    tok_m2 = _make_jwt(priv, "voice-sub-m002", "priya@example.com")
+
+    c = TestClient(main.app, raise_server_exceptions=False)
+    c.headers.update({"Authorization": f"Bearer {tok_m1}"})
+    anon = TestClient(main.app, raise_server_exceptions=False)
+    return {"client": c, "anon": anon, "tok_m1": tok_m1, "tok_m2": tok_m2}
 
 
 @pytest.fixture()
-def client(_app_client, monkeypatch):
-    monkeypatch.setattr(config, "GNANI_API_KEY", "test-gnani-secret-key")
-    monkeypatch.setattr(config, "GNANI_TTS_VOICE", "Shivani")
-    return _app_client
+def client(voice_env):
+    return voice_env["client"]
 
 
 def test_prepare_speech_text_strips_markdown_urls_json():
@@ -287,8 +353,11 @@ def test_router_first_hindi_and_multilang_mid_chat_switching(client, monkeypatch
     assert r_en.status_code == 200
     assert r_en.json()["reply_language"] == "en-IN"
 
-    # Verify logging of transcript, router output, and reply_language without API keys
-    assert "transcript=" in caplog.text
+    # Verify user transcript/chat text is NEVER logged while non-PII metadata stays logged without secrets
+    assert "transcript=" not in caplog.text
+    assert "मुझे कल दिल्ली से इंदौर जाना है" not in caplog.text
+    assert "mera budget kitna bacha hai?" not in caplog.text
+    assert "How much budget is left?" not in caplog.text
     assert "reply_language=" in caplog.text
     assert "test-gnani-secret-key" not in caplog.text
 
@@ -598,9 +667,10 @@ def test_limit_questions_english_hindi_hinglish_and_no_raw_json(client, monkeypa
         assert "1.6x" in txt_empty and "2.5x" in txt_empty
         assert not txt_empty.lstrip().startswith("{")
     finally:
-        seed(session_scope().__enter__() if False else next(iter([None]))) if False else None
         with session_scope() as s:
-            seed(s, force=True)
+            for b in s.query(Booking).filter(Booking.trip_id == "T1").all():
+                b.status = "ACTIVE"
+            s.commit()
 
     # 4. Even if agent returns raw JSON, main.py blocks it and never returns '{' or '['
     async def fake_agent_raw_json(*args, **kwargs):
@@ -612,3 +682,75 @@ def test_limit_questions_english_hindi_hinglish_and_no_raw_json(client, monkeypa
     assert r_guard.status_code == 200
     assert not r_guard.json()["reply_text"].lstrip().startswith("{")
     assert not r_guard.json()["reply_text"].lstrip().startswith("[")
+
+
+def test_voice_auth_ownership_size_limit_and_rate_limit(voice_env, monkeypatch):
+    c = voice_env["client"]
+    anon = voice_env["anon"]
+    wav = _make_wav(1.0)
+
+    # 1. Unauthenticated requests to voice routes return 401
+    assert anon.post("/api/transcribe", files={"audio_file": ("v.wav", wav, "audio/wav")}).status_code == 401
+    assert anon.post("/api/speak", json={"text": "Hello"}).status_code == 401
+    assert anon.post("/api/speak/stream", json={"text": "Hello"}).status_code == 401
+
+    # Mock upstream Gnani HTTP calls cleanly
+    async def fake_post(self, url, headers=None, files=None, data=None, json=None, **kwargs):
+        resp = MagicMock(spec=httpx.Response)
+        resp.status_code = 200
+        if "stt" in str(url):
+            resp.json.return_value = {"success": True, "transcript": "Hello", "detected_language_code": "en-IN"}
+        else:
+            resp.headers = {"content-type": "audio/mpeg"}
+            resp.content = b"ID3-ok"
+        return resp
+
+    class FakeStreamResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield "event: chunk"
+            yield 'data: {"chunk_index": 1, "audio": "UklGRg==", "is_final": true}'
+            yield ""
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "stream", lambda *a, **kw: FakeStreamResp())
+
+    # 2. Cross-user member_id spoofing (M001 passing M002) returns 404 on all three voice endpoints
+    assert c.post(
+        "/api/transcribe",
+        data={"member_id": "M002"},
+        files={"audio_file": ("v.wav", wav, "audio/wav")},
+    ).status_code == 404
+    assert c.post("/api/speak", json={"member_id": "M002", "text": "Hello"}).status_code == 404
+    assert c.post("/api/speak/stream", json={"member_id": "M002", "text": "Hello"}).status_code == 404
+
+    # 3. Omitting member_id succeeds using only the verified token identity
+    assert c.post("/api/transcribe", files={"audio_file": ("v.wav", wav, "audio/wav")}).status_code == 200
+    assert c.post("/api/speak", json={"text": "Hello"}).status_code == 200
+    assert c.post("/api/speak/stream", json={"text": "Hello"}).status_code == 200
+
+    # 4. Rate limits enforced on /api/transcribe (20/min) and /api/speak + /api/speak/stream (30/min)
+    ratelimit.limiter.reset()
+    for _ in range(20):
+        assert c.post("/api/transcribe", files={"audio_file": ("v.wav", wav, "audio/wav")}).status_code == 200
+    assert c.post("/api/transcribe", files={"audio_file": ("v.wav", wav, "audio/wav")}).status_code == 429
+
+    ratelimit.limiter.reset()
+    for _ in range(30):
+        assert c.post("/api/speak", json={"text": "Hi"}).status_code == 200
+    assert c.post("/api/speak", json={"text": "Hi"}).status_code == 429
+    assert c.post("/api/speak/stream", json={"text": "Hi"}).status_code == 429
+
+    # 5. Oversized audio upload (> MAX_AUDIO_BYTES) rejected with 413 before reaching Gnani
+    ratelimit.limiter.reset()
+    monkeypatch.setattr(voice, "MAX_AUDIO_BYTES", 1024)
+    too_big = b"RIFF" + (b"\x00" * 2048)
+    r_big = c.post("/api/transcribe", files={"audio_file": ("big.wav", too_big, "audio/wav")})
+    assert r_big.status_code == 413
