@@ -80,7 +80,8 @@ export default function Profile() {
       { id: "payments", icon: "wallet", label: "Payments", value: paypal === null ? "…" : paypal ? "Connected" : "Not connected", tint: "#003087" },
     ],
     [
-      { id: "switch", icon: "swap", label: "Switch account", value: me.name.split(" ")[0], tint: "#1a1d1b" },
+      ...(ui.canSwitchDemo ? [{ id: "switch", icon: "swap", label: "Switch account", value: me.name.split(" ")[0], tint: "#1a1d1b" }] : []),
+      ...(ui.signedIn ? [{ id: "signout", icon: "close", label: "Sign out", value: me.email, tint: "#b3261e" }] : []),
       { id: "help", icon: "info", label: "Ask Waypoint", value: "Chat", tint: "#d8294f" },
     ],
   ];
@@ -88,6 +89,7 @@ export default function Profile() {
   const open = (id) => {
     if (id === "alerts" || id === "help") return ui.go("chat");
     if (id === "switch") return ui.openAccounts();
+    if (id === "signout") return ui.signOut();
     setPage(id);
   };
 
