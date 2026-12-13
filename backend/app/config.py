@@ -15,6 +15,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 APP_ENV = (os.getenv("APP_ENV") or "production").strip().lower() or "production"
 IS_DEV = APP_ENV == "development"
 IS_PROD = not IS_DEV
+APP_BASE_URL = (os.getenv("APP_BASE_URL") or "http://localhost:5173").strip().rstrip("/") or "http://localhost:5173"
 
 # --- Supabase Auth --------------------------------------------------------
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")

@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app import agent, chat, explore
+from app import agent, chat, config, explore, live_providers
 from app.models import Base, Booking
 from app.scenarios import build_event
 from app.seed import seed
@@ -76,7 +76,64 @@ def test_bookings_new_old_and_pairs(s):
     assert len(b["past_stays"]) > 0
 
 
-def test_chat_intents(s):
+def test_chat_intents(s, monkeypatch):
+    # Guarantee completely offline execution with zero reliance on real provider API keys.
+    monkeypatch.setenv("RAILRADAR_API_KEY", "")
+    monkeypatch.setenv("HASDATA_API_KEY", "")
+    monkeypatch.setattr(config, "RAILRADAR_API_KEY", "")
+    monkeypatch.setattr(config, "HASDATA_API_KEY", "")
+    monkeypatch.setattr(
+        live_providers,
+        "train_live_status",
+        lambda train_number: {
+            "source": "railradar",
+            "train_number": str(train_number),
+            "train_name": "Malwa Express",
+            "status": "Late by 15 min",
+            "delay_min": 15,
+            "current_station": "Mathura Jn",
+        },
+    )
+    monkeypatch.setattr(
+        live_providers,
+        "search_trains_live",
+        lambda origin, destination, date_str="": {
+            "source": "railradar",
+            "origin": origin,
+            "destination": destination,
+            "date": date_str,
+            "trains": [
+                {
+                    "train_number": "12415",
+                    "name": "Intercity Express",
+                    "summary_line": "Intercity Express (12415): departs 06:00 from NDLS, arrives 20:00 at INDB, 14h 00m",
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        live_providers,
+        "search_flights_live",
+        lambda origin, destination, date="": {
+            "source": "hasdata",
+            "origin": origin,
+            "destination": destination,
+            "date": date,
+            "flights": [
+                {
+                    "name": "IndiGo 6E-101",
+                    "airline": "IndiGo",
+                    "flight_number": "6E-101",
+                    "departure_time": "08:00",
+                    "arrival_time": "10:00",
+                    "duration": "2h 00m",
+                    "stops_label": "Nonstop",
+                    "price": 4500,
+                }
+            ],
+        },
+    )
+
     assert "original budget" in chat.reply(s, "M001", "kitna budget bacha hai?")["reply"]
     assert "₹6,720" in chat.reply(s, "M001", "what is my limit")["reply"]
     assert "Nothing has been disrupted" in chat.reply(s, "M001", "why?")["reply"]
