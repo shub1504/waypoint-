@@ -174,3 +174,29 @@ class ChatThread(Base):
     thread_id: Mapped[str] = mapped_column(String(200), primary_key=True)
     member_id: Mapped[str] = mapped_column(String(20), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class BookingBackup(Base):
+    """Proactive rebooking backup option prepared per booking (never a held seat or locked price)."""
+    __tablename__ = "booking_backups"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    booking_id: Mapped[str] = mapped_column(String(30), unique=True, index=True)
+    member_id: Mapped[str] = mapped_column(String(20), index=True)
+    trip_id: Mapped[str] = mapped_column(String(20), index=True)
+    # READY | OFFERED | PROCESSING | ACCEPTED | DECLINED | EXPIRED | UNAVAILABLE | FAILED
+    status: Mapped[str] = mapped_column(String(20), default="READY")
+    option_label: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    option_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    travel_date: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    departure_time: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    previous_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(20), default="simulated")  # live | simulated
+    within_limit: Mapped[bool] = mapped_column(Boolean, default=True)
+    limit_reason: Mapped[str] = mapped_column(Text, default="")
+    provider_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    paypal_request_key: Mapped[str] = mapped_column(String(48))
+    decision_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rebooked_booking_id: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

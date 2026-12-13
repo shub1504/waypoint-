@@ -20,6 +20,7 @@ APP_TABLES = (
     "vault_tokens",
     "vault_setups",
     "chat_threads",
+    "booking_backups",
 )
 
 

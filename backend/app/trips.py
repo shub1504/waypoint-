@@ -4,6 +4,7 @@ import re
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import backups
 from app.models import Booking, Member, Trip
 
 PURPOSES = ("temple", "business", "monument", "leisure")
@@ -59,4 +60,6 @@ def create_trip(session: Session, member_id: str, data: dict) -> Trip:
     session.add(trip)
     session.add_all(bookings)
     session.flush()
+    for b in bookings:
+        backups.prepare_backup(session, b.id)
     return trip

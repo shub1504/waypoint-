@@ -817,8 +817,13 @@ def fetch_live_flights(origin: str, destination: str, date_str: str, budget: flo
 
 def get_trains_for_booking(origin: str, destination: str, date_str: str) -> List[Dict[str, Any]]:
     """Retrieve train options for booking verification on the server.
-    Ensures both live RailRadar trains and simulated trains match reliably."""
+    Ensures live RailRadar trains, default simulated trains, and limit=10 search results all match."""
     sim_trains = simulate_trains(origin, destination, date_str)
+    seen = {t["train_no"] for t in sim_trains}
+    for t in simulate_trains(origin, destination, date_str, limit=10):
+        if t["train_no"] not in seen:
+            sim_trains.append(t)
+            seen.add(t["train_no"])
     try:
         live_trains = fetch_live_trains(origin, destination, date_str)
         if live_trains:
