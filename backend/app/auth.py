@@ -210,12 +210,18 @@ def enforce_api_auth(
     authorization: str | None = Header(default=None),
     x_dev_member_id: str | None = Header(default=None),
 ) -> str | None:
-    """Default-deny FastAPI gate applied at app level: every route requires auth unless explicitly public."""
+    """Default-deny FastAPI gate applied at app level: every /api route requires auth unless explicitly public."""
     if conn.scope.get("type") == "websocket":
         return None
     method = getattr(conn, "method", "GET").upper()
-    key = (method, conn.url.path)
+    path = conn.url.path
+    key = (method, path)
     if key in PUBLIC_ROUTES or (config.IS_DEV and key in _DEV_DOCS):
+        return None
+    # Non-API GET/HEAD requests serve static frontend assets / SPA shell (checked for traversal & dotfiles there).
+    if method in ("GET", "HEAD") and path != "/api" and not path.startswith("/api/"):
+        if path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect") and config.IS_PROD:
+            raise HTTPException(status_code=404, detail="Not found")
         return None
     cached = getattr(conn.state, "member_id", None)
     if cached:

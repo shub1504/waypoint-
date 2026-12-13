@@ -102,7 +102,7 @@ export default function Chat() {
   const threadId = useMemo(() => getThreadId(memberId), [memberId]);
 
   useEffect(() => {
-    get("/api/health").then((h) => {
+    get("/api/system/status").then((h) => {
       setEngine(h.chat || "rules");
       if (h.chat === "adk") setSuggest(START_ADK);
     }).catch(() => {});

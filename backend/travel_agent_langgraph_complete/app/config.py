@@ -9,7 +9,13 @@ APP_ENV = (os.getenv("APP_ENV") or _local_env.get("APP_ENV") or "production").st
 IS_DEV = APP_ENV == "development"
 IS_PROD = not IS_DEV
 _raw_cors = os.getenv("CORS_ORIGINS") or _local_env.get("CORS_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
-CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip() and o.strip() != "*"]
+CORS_ORIGINS = [o.strip().rstrip("/") for o in _raw_cors.split(",") if o.strip() and o.strip() != "*"]
+
+_langsmith_key = (os.getenv("LANGSMITH_API_KEY") or _local_env.get("LANGSMITH_API_KEY") or "").strip()
+_langsmith_req = (os.getenv("LANGSMITH_TRACING") or _local_env.get("LANGSMITH_TRACING") or "false").strip().lower()
+LANGSMITH_TRACING = _langsmith_req in ("true", "1", "yes") and bool(_langsmith_key)
+os.environ["LANGSMITH_TRACING"] = "true" if LANGSMITH_TRACING else "false"
+os.environ["LANGCHAIN_TRACING_V2"] = os.environ["LANGSMITH_TRACING"]
 
 MODEL_NAME = os.getenv("MODEL_NAME") or os.getenv("GEMINI_MODEL") or _local_env.get("MODEL_NAME") or _local_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or _local_env.get("GOOGLE_API_KEY") or _local_env.get("GEMINI_API_KEY")

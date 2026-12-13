@@ -5,15 +5,17 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app import agent, auth, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, router, trips as trips_mod
+from app import agent, auth, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, ratelimit, router, security, trips as trips_mod
 from app.bus import make_bus
 from app.db import engine, init_db, session_scope
 from app.models import Booking, Decision, Member, Payment, Trip, VaultSetup
@@ -144,6 +146,51 @@ async def lifespan(app: FastAPI):
         await bus.close()
 
 
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _resolve_spa_file(raw_path: str) -> Path | None:
+    clean = (raw_path or "").lstrip("/")
+    if (
+        clean == "api"
+        or clean.startswith("api/")
+        or clean == "ws"
+        or clean in ("docs", "redoc", "openapi.json", "docs/oauth2-redirect")
+        or "\x00" in clean
+        or "\\" in clean
+        or clean.endswith(".map")
+    ):
+        return None
+    parts = [p for p in clean.split("/") if p]
+    if any(p in (".", "..") or p.startswith(".") for p in parts):
+        return None
+    if not FRONTEND_DIST.is_dir():
+        return None
+    dist_root = FRONTEND_DIST.resolve()
+    if parts:
+        candidate = (dist_root / Path(*parts)).resolve()
+        if not candidate.is_relative_to(dist_root):
+            return None
+        if candidate.is_file():
+            return candidate
+        if "." in parts[-1]:
+            return None
+    index_file = dist_root / "index.html"
+    return index_file if index_file.is_file() else None
+
+
+class SPAStaticMiddleware(BaseHTTPMiddleware):
+    """Serve built React assets and SPA routes on same origin without shadowing API 404/405 behavior."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        if response.status_code == 404 and request.method in ("GET", "HEAD"):
+            target = _resolve_spa_file(request.url.path)
+            if target is not None:
+                return FileResponse(target)
+        return response
+
+
 app = FastAPI(
     title="Waypoint - Disruption Concierge",
     lifespan=lifespan,
@@ -152,7 +199,16 @@ app = FastAPI(
     openapi_url="/openapi.json" if config.IS_DEV else None,
     dependencies=[Depends(auth.enforce_api_auth)],
 )
-app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(SPAStaticMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Dev-Member-Id"],
+)
+app.add_middleware(security.SecurityHeadersMiddleware)
+security.install_generic_error_handler(app)
 if travel_agent_app is not None:
     app.mount("/api/travel-agent", travel_agent_app)
 
@@ -180,7 +236,7 @@ if config.IS_DEV:
     app.openapi = _combined_openapi
 
 
-@app.get("/api/auth/config")
+@app.get("/api/auth/config", dependencies=[Depends(ratelimit.rate_limit("auth_config", 60, 60))])
 def auth_config():
     return {
         "dev_mode": config.IS_DEV,
@@ -188,7 +244,7 @@ def auth_config():
     }
 
 
-@app.get("/api/auth/me")
+@app.get("/api/auth/me", dependencies=[Depends(ratelimit.rate_limit("auth_me", 30, 60))])
 def auth_me(
     request: Request,
     current_mid: str = Depends(auth.current_member_id),
@@ -203,16 +259,26 @@ def auth_me(
 
 @app.get("/api/health")
 def health():
+    return {"ok": True}
+
+
+@app.get("/api/system/status")
+def system_status(current_mid: str = Depends(auth.current_member_id)):
     ta_status = False
     if travel_agent_ready:
         try:
             from travel_agent_langgraph_complete.app import graph as tagraph
-            ta_status = tagraph.checkpointer_mode or True
+            ta_status = bool(tagraph.checkpointer_mode or True)
         except Exception:
             ta_status = True
-    return {"ok": True, "bus": bus.name, "db": engine.dialect.name,
-            "chat": "adk" if chat_agent.available() else "rules",
-            "travel_agent": ta_status}
+    out = {
+        "chat": "adk" if chat_agent.available() else "rules",
+        "travel_agent": ta_status,
+    }
+    if config.IS_DEV:
+        out["bus"] = bus.name
+        out["db"] = engine.dialect.name
+    return out
 
 
 @app.get("/api/rules")
@@ -247,31 +313,31 @@ def trips(current_mid: str = Depends(auth.current_member_id)):
 
 class TransportIn(BaseModel):
     kind: str = Field(pattern="^(FLIGHT|TRAIN|BUS)$")
-    origin: str
-    destination: str
-    name: str = ""
-    price: float = Field(gt=0)
+    origin: str = Field(min_length=1, max_length=60)
+    destination: str = Field(min_length=1, max_length=60)
+    name: str = Field(default="", max_length=120)
+    price: float = Field(gt=0, le=10_000_000)
 
 
 class HotelIn(BaseModel):
-    name: str
-    area: str = ""
-    distance_km: float = Field(default=1.0, ge=0)
+    name: str = Field(min_length=1, max_length=120)
+    area: str = Field(default="", max_length=60)
+    distance_km: float = Field(default=1.0, ge=0, le=500)
     nights: int = Field(default=1, ge=1, le=60)
-    price_per_night: float = Field(gt=0)
+    price_per_night: float = Field(gt=0, le=1_000_000)
 
 
 class TripIn(BaseModel):
-    member_id: str | None = None
-    title: str = ""
-    destination: str
+    member_id: str | None = Field(default=None, max_length=20)
+    title: str = Field(default="", max_length=120)
+    destination: str = Field(min_length=1, max_length=60)
     purpose_type: str = Field(pattern="^(temple|business|monument|leisure)$")
-    purpose_place: str = ""
-    transports: list[TransportIn] = []
-    hotels: list[HotelIn] = []
+    purpose_place: str = Field(default="", max_length=80)
+    transports: list[TransportIn] = Field(default_factory=list, max_length=20)
+    hotels: list[HotelIn] = Field(default_factory=list, max_length=10)
 
 
-@app.post("/api/trips")
+@app.post("/api/trips", dependencies=[Depends(ratelimit.rate_limit("trips_create", 10, 60))])
 async def add_trip(body: TripIn, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:
@@ -290,13 +356,13 @@ STATION_CODE_RE = re.compile(r"^[A-Z]{2,5}$")
 
 
 class JourneyBookIn(BaseModel):
-    member_id: str | None = None
-    train_no: str
-    cls: str
-    date: str
-    from_station: str = Field(alias="from")
-    to_station: str = Field(alias="to")
-    budget: float = Field(gt=0)
+    member_id: str | None = Field(default=None, max_length=20)
+    train_no: str = Field(min_length=1, max_length=20)
+    cls: str = Field(min_length=1, max_length=10)
+    date: str = Field(min_length=8, max_length=20)
+    from_station: str = Field(alias="from", min_length=2, max_length=10)
+    to_station: str = Field(alias="to", min_length=2, max_length=10)
+    budget: float = Field(gt=0, le=1_000_000)
     confirm_over_budget: bool = False
 
     model_config = {
@@ -306,7 +372,7 @@ class JourneyBookIn(BaseModel):
 
 
 @app.get("/api/journey/stations")
-def journey_stations(mode: str = Query("train")):
+def journey_stations(mode: str = Query("train", max_length=16)):
     if mode == "flight":
         return [{"code": code, "name": name} for code, name in sorted(journey.AIRPORT_NAMES.items(), key=lambda x: x[1])]
     return [{"code": code, "name": name} for code, name in sorted(journey.STATION_NAMES.items(), key=lambda x: x[1])]
@@ -317,14 +383,14 @@ def journey_airports():
     return [{"code": code, "name": name} for code, name in sorted(journey.AIRPORT_NAMES.items(), key=lambda x: x[1])]
 
 
-@app.get("/api/journey/search")
+@app.get("/api/journey/search", dependencies=[Depends(ratelimit.rate_limit("journey_search", 30, 60))])
 def search_journey(
-    from_station: str = Query(..., alias="from"),
-    to_station: str = Query(..., alias="to"),
-    date: str = Query(...),
-    budget: float = Query(...),
-    mode: str = Query("train"),
-    limit: int = Query(10),
+    from_station: str = Query(..., alias="from", min_length=2, max_length=10),
+    to_station: str = Query(..., alias="to", min_length=2, max_length=10),
+    date: str = Query(..., min_length=8, max_length=20),
+    budget: float = Query(..., gt=0, le=1_000_000),
+    mode: str = Query("train", max_length=16),
+    limit: int = Query(10, ge=1, le=50),
 ):
     orig = from_station.strip().upper()
     dest = to_station.strip().upper()
@@ -348,7 +414,7 @@ def search_journey(
     return journey.search_journey(orig, dest, date_str, budget, mode=mode, limit=limit)
 
 
-@app.post("/api/journey/book")
+@app.post("/api/journey/book", dependencies=[Depends(ratelimit.rate_limit("journey_book", 10, 60))])
 async def book_journey(body: JourneyBookIn, current_mid: str = Depends(auth.current_member_id)):
     if body.member_id is not None:
         with session_scope() as s:
@@ -473,10 +539,10 @@ async def book_journey(body: JourneyBookIn, current_mid: str = Depends(auth.curr
 
 
 class CancelIn(BaseModel):
-    trip_id: str
-    booking_id: str | None = None  # None = the whole trip
-    reason: str
-    note: str = ""
+    trip_id: str = Field(min_length=1, max_length=30)
+    booking_id: str | None = Field(default=None, max_length=30)  # None = the whole trip
+    reason: str = Field(min_length=1, max_length=40)
+    note: str = Field(default="", max_length=200)
 
 
 @app.get("/api/cancel/reasons")
@@ -609,33 +675,44 @@ def member_dict(m: Member) -> dict:
 
 
 class MemberUpdate(BaseModel):
-    name: str | None = None
-    email: str | None = None
-    phone: str | None = None
-    budget_level: str | None = None
-    alert_channel: str | None = None
-    home_city: str | None = None
+    name: str | None = Field(default=None, max_length=80)
+    email: str | None = Field(default=None, max_length=120)
+    phone: str | None = Field(default=None, max_length=20)
+    budget_level: str | None = Field(default=None, max_length=16)
+    alert_channel: str | None = Field(default=None, max_length=16)
+    home_city: str | None = Field(default=None, max_length=60)
     consent_autorebook: bool | None = None
     consent_history: bool | None = None
 
 
+class ChatHistoryItem(BaseModel):
+    sender: str | None = Field(default=None, alias="from", max_length=20)
+    text: str = Field(default="", max_length=4000)
+
+    model_config = {
+        "populate_by_name": True,
+        "extra": "ignore",
+    }
+
+
 class ChatIn(BaseModel):
-    member_id: str | None = None
-    text: str
-    history: list[dict] = []
+    member_id: str | None = Field(default=None, max_length=20)
+    text: str = Field(min_length=1, max_length=2000)
+    history: list[ChatHistoryItem] = Field(default_factory=list, max_length=20)
 
 
 class ChatRouteIn(BaseModel):
-    member_id: str | None = None
-    text: str
-    thread_id: str | None = None
-    history: list[dict] = []
+    member_id: str | None = Field(default=None, max_length=20)
+    text: str = Field(min_length=1, max_length=2000)
+    thread_id: str | None = Field(default=None, max_length=200)
+    history: list[ChatHistoryItem] = Field(default_factory=list, max_length=20)
 
 
-@app.post("/api/chat/route")
+@app.post("/api/chat/route", dependencies=[Depends(ratelimit.rate_limit("chat", 20, 60))])
 async def chat_route(body: ChatRouteIn, current_mid: str = Depends(auth.current_member_id)):
     """Fast routing decision: checks thread interrupts, then classifies intent."""
     prof = None
+    history_dicts = [h.model_dump(by_alias=True) for h in body.history]
     with session_scope() as s:
         if body.member_id is not None:
             auth.require_owned(s, Member, body.member_id, current_mid)
@@ -665,13 +742,13 @@ async def chat_route(body: ChatRouteIn, current_mid: str = Depends(auth.current_
         member_id=current_mid,
         text=body.text,
         member_profile=prof,
-        history=body.history,
+        history=history_dicts,
     )
     return decision.model_dump()
 
 
 class SwitchIn(BaseModel):
-    label: str
+    label: str = Field(min_length=1, max_length=200)
 
 
 @app.get("/api/members")
@@ -767,6 +844,7 @@ async def booking_switch(booking_id: str, body: SwitchIn, current_mid: str = Dep
 
 
 async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
+    history_dicts = [h.model_dump(by_alias=True) for h in body.history]
     with session_scope() as s:
         if body.member_id is not None:
             auth.require_owned(s, Member, body.member_id, current_mid)
@@ -777,7 +855,7 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
     fast = router.is_fastpath(body.text)
     if fast is not None:
         with session_scope() as s:
-            res = chat.reply(s, current_mid, body.text, history=body.history)
+            res = chat.reply(s, current_mid, body.text, history=history_dicts)
             return dict(
                 reply=res["reply"],
                 actions=[],
@@ -802,7 +880,7 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
 
     if can_fastpath_travel:
         with session_scope() as s:
-            res = chat.reply(s, current_mid, body.text, history=body.history)
+            res = chat.reply(s, current_mid, body.text, history=history_dicts)
             if res.get("engine") == "live":
                 return dict(
                     reply=res["reply"],
@@ -816,7 +894,7 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
         member_id=current_mid,
         text=body.text,
         member_profile=member_p,
-        history=body.history,
+        history=history_dicts,
     )
 
     # 4. If router classified as live_search: execute directly (Option 2) without 2 extra LLM hops
@@ -825,7 +903,7 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
             aug_text = body.text
             if route_dec.origin and route_dec.destination:
                 aug_text = f"from {route_dec.origin} to {route_dec.destination} {route_dec.mode or 'transport'} {route_dec.date or ''}"
-            res = chat.reply(s, current_mid, aug_text, history=body.history)
+            res = chat.reply(s, current_mid, aug_text, history=history_dicts)
             return dict(
                 reply=res["reply"],
                 actions=[],
@@ -836,7 +914,7 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
     # 5. Full agent for account reasoning, alternatives, or proposals
     if chat_agent.available():
         try:
-            out = await chat_agent.ask(current_mid, body.text, history=body.history)
+            out = await chat_agent.ask(current_mid, body.text, history=history_dicts)
             return dict(
                 reply=out["reply"],
                 actions=out.get("actions", []),
@@ -847,7 +925,7 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
             log.warning("Agent chat failed, using rules fallback: %s", e)
 
     with session_scope() as s:
-        res = chat.reply(s, current_mid, body.text, history=body.history)
+        res = chat.reply(s, current_mid, body.text, history=history_dicts)
         return dict(
             reply=res["reply"],
             actions=[],
@@ -856,13 +934,13 @@ async def _process_chat_turn(body: ChatIn, current_mid: str) -> dict:
         )
 
 
-@app.post("/api/chat")
+@app.post("/api/chat", dependencies=[Depends(ratelimit.rate_limit("chat", 20, 60))])
 async def chat_reply(body: ChatIn, current_mid: str = Depends(auth.current_member_id)):
     """Direct fast-path chat response."""
     return await _process_chat_turn(body, current_mid)
 
 
-@app.post("/api/chat/stream")
+@app.post("/api/chat/stream", dependencies=[Depends(ratelimit.rate_limit("chat", 20, 60))])
 async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_member_id)):
     """Server-Sent Events streaming chat response for real-time typing UI."""
     if body.member_id is not None:
@@ -897,7 +975,7 @@ async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_memb
             yield f'event: complete\ndata: {json.dumps(complete_payload)}\n\n'
         except Exception as e:
             log.exception("Error in chat stream: %s", e)
-            yield f'event: error\ndata: {{"message": {json.dumps(str(e))}}}\n\n'
+            yield 'event: error\ndata: {"message": "Unable to process your message right now. Please try again."}\n\n'
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -931,12 +1009,12 @@ class PayOrderIn(BaseModel):
     order_id: str = Field(min_length=8, max_length=40, pattern=r"^[A-Za-z0-9\-]+$")
 
 
-@app.post("/api/payments/start")
+@app.post("/api/payments/start", dependencies=[Depends(ratelimit.rate_limit("payments", 10, 60))])
 def pay_start(body: PayStartIn, current_mid: str = Depends(auth.current_member_id)):
     return _pay(payments.start_payment, body.booking_id, owner_mid=current_mid, booking_id=body.booking_id)
 
 
-@app.post("/api/payments/authorize-by-order")
+@app.post("/api/payments/authorize-by-order", dependencies=[Depends(ratelimit.rate_limit("payments", 10, 60))])
 def pay_authorize_by_order(body: PayOrderIn, current_mid: str = Depends(auth.current_member_id)):
     """The PayPal return page only knows the order id (the token in the URL)."""
     with session_scope() as s:
@@ -948,7 +1026,7 @@ def pay_authorize_by_order(body: PayOrderIn, current_mid: str = Depends(auth.cur
     return _pay(payments.authorize, pid, owner_mid=current_mid, payment_id=pid)
 
 
-@app.post("/api/payments/{payment_id}/capture")
+@app.post("/api/payments/{payment_id}/capture", dependencies=[Depends(ratelimit.rate_limit("payments", 10, 60))])
 def pay_capture(payment_id: int, current_mid: str = Depends(auth.current_member_id)):
     return _pay(payments.capture, payment_id, owner_mid=current_mid, payment_id=payment_id)
 
@@ -961,7 +1039,7 @@ def pay_for_booking(booking_id: str, current_mid: str = Depends(auth.current_mem
         return [payment_dict(p) for p in rows]
 
 
-@app.post("/api/members/{member_id}/paypal/setup")
+@app.post("/api/members/{member_id}/paypal/setup", dependencies=[Depends(ratelimit.rate_limit("paypal_setup", 10, 60))])
 def paypal_setup(member_id: str, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:
@@ -976,7 +1054,7 @@ class PaySetupDoneIn(BaseModel):
     setup_id: str = Field(min_length=8, max_length=40, pattern=r"^[A-Za-z0-9\-]+$")
 
 
-@app.post("/api/members/{member_id}/paypal/complete")
+@app.post("/api/members/{member_id}/paypal/complete", dependencies=[Depends(ratelimit.rate_limit("paypal_setup", 10, 60))])
 def paypal_complete(member_id: str, body: PaySetupDoneIn, current_mid: str = Depends(auth.current_member_id)):
     try:
         with session_scope() as s:

@@ -20,7 +20,7 @@ export default function DemoPanel() {
 
   useEffect(() => {
     get("/api/scenarios").then(setScenarios).catch(() => {});
-    get("/api/health").then(setHealth).catch(() => {});
+    get("/api/system/status").then(setHealth).catch(() => {});
   }, []);
 
   const names = Object.fromEntries(ui.members.map((m) => [m.id, m.name.split(" ")[0]]));
