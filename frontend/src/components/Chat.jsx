@@ -177,7 +177,7 @@ export default function Chat() {
   const threadId = useMemo(() => getThreadId(memberId), [memberId]);
 
   useEffect(() => {
-    get("/api/health").then((h) => {
+    get("/api/system/status").then((h) => {
       setEngine(h.chat || "rules");
       if (h.chat === "adk") setSuggest(START_ADK);
     }).catch(() => {});
@@ -255,7 +255,7 @@ export default function Chat() {
     fd.append("audio_file", wavBlob, "recording.wav");
     fd.append("member_id", String(ui.memberId));
     fd.append("language_code", voiceLang);
-    const resp = await fetch("/api/transcribe", { method: "POST", body: fd });
+    const resp = await fetch("/api/transcribe", { method: "POST", headers: { ...authHeaders() }, body: fd });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.detail || `Transcription failed (${resp.status})`);
@@ -293,7 +293,7 @@ export default function Chat() {
           const resp = await fetch("/api/speak/stream", {
             method: "POST",
             cache: "no-store",
-            headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+            headers: { "Content-Type": "application/json", "Accept": "text/event-stream", ...authHeaders() },
             body: reqBody,
             signal: controller.signal,
           });
@@ -452,7 +452,7 @@ export default function Chat() {
       const resp = await fetch("/api/speak", {
         method: "POST",
         cache: "no-store",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: reqBody,
         signal: controller.signal,
       });

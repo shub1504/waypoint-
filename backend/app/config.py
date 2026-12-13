@@ -15,6 +15,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 APP_ENV = (os.getenv("APP_ENV") or "production").strip().lower() or "production"
 IS_DEV = APP_ENV == "development"
 IS_PROD = not IS_DEV
+APP_BASE_URL = (os.getenv("APP_BASE_URL") or "http://localhost:5173").strip().rstrip("/") or "http://localhost:5173"
 
 # --- Supabase Auth --------------------------------------------------------
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
@@ -56,8 +57,21 @@ USE_LIVE_DATA = os.getenv("USE_LIVE_DATA", "false").lower() in ("true", "1", "ye
 GNANI_API_KEY = os.getenv("GNANI_API_KEY", "")
 GNANI_TTS_VOICE = os.getenv("GNANI_TTS_VOICE", "Shivani")
 
-# --- CORS (React dev server) ---------------------------------------------
-CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+# LangSmith tracing stays OFF by default unless both explicitly enabled and an API key is provided.
+LANGSMITH_API_KEY = (os.getenv("LANGSMITH_API_KEY") or "").strip()
+LANGSMITH_TRACING = (
+    os.getenv("LANGSMITH_TRACING", "false").strip().lower() in ("true", "1", "yes")
+    and bool(LANGSMITH_API_KEY)
+)
+os.environ["LANGSMITH_TRACING"] = "true" if LANGSMITH_TRACING else "false"
+os.environ["LANGCHAIN_TRACING_V2"] = os.environ["LANGSMITH_TRACING"]
+
+# --- CORS (exact origins only, never '*') ---------------------------------
+CORS_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip() and o.strip() != "*"
+]
 
 # --- PayPal (Sandbox only) -----------------------------------------------
 PAYPAL_CLIENT_ID = os.getenv("PAYPAL_CLIENT_ID", "")

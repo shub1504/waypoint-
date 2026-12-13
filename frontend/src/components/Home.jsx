@@ -54,14 +54,16 @@ export default function Home() {
 
   return (
     <div className="dash">
-      <div className="mchips" role="tablist" aria-label="Travellers">
-        <button className="mchip add" onClick={ui.openAccounts} aria-label="Add or switch account"><Icon name="plus" size={18} /></button>
-        {ui.members.map((m) => (
-          <button key={m.id} role="tab" aria-selected={m.id === ui.memberId} className={"mchip " + (m.id === ui.memberId ? "on" : "")} onClick={() => ui.setMemberId(m.id)}>
-            <Avatar m={m} cls="xs" />{nameShort(m.name)}
-          </button>
-        ))}
-      </div>
+      {ui.canSwitchDemo && (
+        <div className="mchips" role="tablist" aria-label="Travellers">
+          <button className="mchip add" onClick={ui.openAccounts} aria-label="Add or switch account"><Icon name="plus" size={18} /></button>
+          {ui.members.map((m) => (
+            <button key={m.id} role="tab" aria-selected={m.id === ui.memberId} className={"mchip " + (m.id === ui.memberId ? "on" : "")} onClick={() => ui.setMemberId(m.id)}>
+              <Avatar m={m} cls="xs" />{nameShort(m.name)}
+            </button>
+          ))}
+        </div>
+      )}
 
       <h1 className="bigtitle">Your trips</h1>
 

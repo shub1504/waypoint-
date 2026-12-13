@@ -1,10 +1,11 @@
-"""Supabase Auth JWT verification and Member identity resolution.
+"""Supabase Auth JWT verification, default-deny route gate, ownership checks, and WS auth.
 
 Identity rules:
 - In production (or whenever a Bearer token is provided), identity comes ONLY
   from the cryptographically verified Supabase JWT (`sub` claim), never from
   request bodies, query strings, or URL path parameters.
 - Demo accounts (M001..M003) and account switching work ONLY when APP_ENV=development.
+- Ownership checks return HTTP 404 when a resource belongs to another user.
 """
 from __future__ import annotations
 
@@ -14,19 +15,36 @@ from typing import Any
 
 import jwt
 from fastapi import Header, HTTPException
+from starlette.requests import HTTPConnection
 from jwt import InvalidTokenError, PyJWKClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import config
 from app.db import session_scope
-from app.models import Member
+from app.models import Booking, ChatThread, Decision, Member, Payment, Trip, VaultSetup
 
 log = logging.getLogger("waypoint.auth")
 
 _ALLOWED_ASYMMETRIC_ALGS = {"ES256", "RS256", "EdDSA"}
 _DEMO_MEMBER_IDS = frozenset({"M001", "M002", "M003"})
 _jwks_clients: dict[str, PyJWKClient] = {}
+
+# Explicit list of endpoints allowed without authentication.
+PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/api/health"),
+    ("GET", "/api/auth/config"),
+})
+
+if config.IS_DEV:
+    _DEV_DOCS = frozenset({
+        ("GET", "/docs"),
+        ("GET", "/redoc"),
+        ("GET", "/openapi.json"),
+        ("GET", "/docs/oauth2-redirect"),
+    })
+else:
+    _DEV_DOCS = frozenset()
 
 
 class AuthError(Exception):
@@ -187,11 +205,152 @@ def resolve_member_from_headers(
     raise HTTPException(status_code=401, detail="Authentication required")
 
 
+def enforce_api_auth(
+    conn: HTTPConnection,
+    authorization: str | None = Header(default=None),
+    x_dev_member_id: str | None = Header(default=None),
+) -> str | None:
+    """Default-deny FastAPI gate applied at app level: every /api route requires auth unless explicitly public."""
+    if conn.scope.get("type") == "websocket":
+        return None
+    method = getattr(conn, "method", "GET").upper()
+    path = conn.url.path
+    key = (method, path)
+    if key in PUBLIC_ROUTES or (config.IS_DEV and key in _DEV_DOCS):
+        return None
+    # Non-API GET/HEAD requests serve static frontend assets / SPA shell (checked for traversal & dotfiles there).
+    if method in ("GET", "HEAD") and path != "/api" and not path.startswith("/api/"):
+        if path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect") and config.IS_PROD:
+            raise HTTPException(status_code=404, detail="Not found")
+        return None
+    cached = getattr(conn.state, "member_id", None)
+    if cached:
+        return cached
+    with session_scope() as s:
+        m, created = resolve_member_from_headers(s, authorization, x_dev_member_id)
+        conn.state.member_id = m.id
+        conn.state.auth_created = created
+        return m.id
+
+
 def current_member_id(
+    conn: HTTPConnection,
     authorization: str | None = Header(default=None),
     x_dev_member_id: str | None = Header(default=None),
 ) -> str:
     """FastAPI dependency returning the authenticated member_id (never trusts body/URL)."""
+    cached = getattr(conn.state, "member_id", None)
+    if cached:
+        return cached
     with session_scope() as s:
-        m, _ = resolve_member_from_headers(s, authorization, x_dev_member_id)
+        m, created = resolve_member_from_headers(s, authorization, x_dev_member_id)
+        conn.state.member_id = m.id
+        conn.state.auth_created = created
         return m.id
+
+
+def require_owned(
+    session: Session,
+    model: type,
+    obj_id: Any,
+    owner_member_id: str,
+    detail: str | None = None,
+) -> Any:
+    """Reusable ownership check for member, trip, booking, decision, payment, vault setup & chat thread.
+
+    Always raises HTTP 404 when the resource does not exist OR belongs to another user.
+    """
+    if obj_id is None or str(obj_id).strip() == "":
+        raise HTTPException(status_code=404, detail=detail or "Not found")
+
+    if model is Member:
+        row = session.get(Member, obj_id)
+        if row is None or row.id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown member")
+        return row
+
+    if model is Trip:
+        row = session.get(Trip, obj_id)
+        if row is None or row.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown trip")
+        return row
+
+    if model is Booking:
+        row = session.get(Booking, obj_id)
+        trip = session.get(Trip, row.trip_id) if row is not None else None
+        if row is None or trip is None or trip.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown booking")
+        return row
+
+    if model is Decision:
+        row = session.get(Decision, obj_id)
+        if row is None or row.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown decision")
+        return row
+
+    if model is Payment:
+        row = session.get(Payment, obj_id)
+        if row is None or row.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown payment")
+        return row
+
+    if model is VaultSetup:
+        row = session.scalar(select(VaultSetup).where(VaultSetup.setup_id == str(obj_id)))
+        if row is None or row.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown PayPal setup")
+        return row
+
+    if model is ChatThread:
+        row = session.get(ChatThread, str(obj_id))
+        if row is None or row.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail=detail or "Unknown thread")
+        return row
+
+    raise TypeError(f"Unsupported ownership model: {model}")
+
+
+def bind_or_check_thread(session: Session, thread_id: str, owner_member_id: str) -> ChatThread:
+    """Bind a new thread_id to the logged-in member, or return 404 if owned by another user."""
+    tid = str(thread_id or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="Invalid thread_id")
+    row = session.get(ChatThread, tid)
+    if row is not None:
+        if row.member_id != owner_member_id:
+            raise HTTPException(status_code=404, detail="Unknown thread")
+        return row
+    row = ChatThread(thread_id=tid, member_id=owner_member_id)
+    session.add(row)
+    session.flush()
+    return row
+
+
+def is_allowed_ws_origin(origin: str | None) -> bool:
+    """Validate WebSocket Origin header against exact configured origins (no wildcard)."""
+    if not origin:
+        return False
+    clean = origin.strip().rstrip("/")
+    allowed = {o.strip().rstrip("/") for o in config.CORS_ORIGINS if o.strip() and o.strip() != "*"}
+    return clean in allowed
+
+
+def authenticate_ws_frame(payload: Any) -> str:
+    """Authenticate a WebSocket first-frame payload without putting tokens in the URL."""
+    if not isinstance(payload, dict) or payload.get("type") != "auth":
+        raise AuthError("Expected auth handshake frame")
+
+    token = payload.get("token")
+    if isinstance(token, str) and token.strip():
+        claims = verify_supabase_token(token.strip())
+        with session_scope() as s:
+            m, _ = get_or_create_member_for_claims(s, claims)
+            return m.id
+
+    if config.IS_DEV:
+        dev_id = payload.get("dev_member_id")
+        if isinstance(dev_id, str) and dev_id.strip():
+            with session_scope() as s:
+                m, _ = resolve_member_from_headers(s, None, dev_id.strip())
+                return m.id
+
+    raise AuthError("Authentication required")
