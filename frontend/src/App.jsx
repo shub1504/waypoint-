@@ -1,9 +1,10 @@
 //App.jsx
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { inr, post } from "./api.js";
+import { get, inr, post, setAuthHeaderProvider } from "./api.js";
 import { useLive } from "./live.js";
 import { useMedia } from "./useMedia.js";
+import { supabase } from "./supabase.js";
 import { UI } from "./ui.js";
 import { Icon } from "./components/Icons.jsx";
 import Home from "./components/Home.jsx";
@@ -14,6 +15,7 @@ import DemoPanel from "./components/DemoPanel.jsx";
 import Avatar from "./components/Avatar.jsx";
 import Logo from "./components/Logo.jsx";
 import AddAccount from "./components/AddAccount.jsx";
+import AuthScreen from "./components/AuthScreen.jsx";
 import { TripSheet } from "./components/TripCard.jsx";
 
 const TABS = [
@@ -23,7 +25,7 @@ const TABS = [
   { id: "profile", label: "Profile", icon: "user" },
 ];
 
-function loadMember() {
+function loadDevMember() {
   try { return localStorage.getItem("wp_member") || "M001"; } catch { return "M001"; }
 }
 
@@ -31,17 +33,59 @@ export default function App() {
   const desktop = useMedia("(min-width: 900px)"); // laptop layout: sidebar + centred feed
   const rail = useMedia("(min-width: 1180px)");   // wide laptop: right column + labelled sidebar
   const [tab, setTab] = useState("home");
-  const [memberId, setMemberIdRaw] = useState(loadMember);
+  const [authConfig, setAuthConfig] = useState({ loaded: false, devMode: false });
+  const [sessionReady, setSessionReady] = useState(!supabase);
+  const [session, setSession] = useState(null);
+  const [authUser, setAuthUser] = useState(null);
+  const [devMemberId, setDevMemberIdRaw] = useState(loadDevMember);
   const [sheet, setSheet] = useState(null);
   const [toastMsg, setToastMsg] = useState(null);
   const [unread, setUnread] = useState({ home: 0, chat: 0 });
   const [exploreTarget, setExploreTarget] = useState(null);
   const screen = useRef(null);
 
-  const setMemberId = useCallback((id) => {
-    setMemberIdRaw(id);
-    try { localStorage.setItem("wp_member", id); } catch { /* private mode: fine */ }
+  const signedIn = Boolean(session?.access_token);
+  const canSwitchDemo = authConfig.devMode && !signedIn;
+  const memberId = signedIn ? (authUser?.id || "") : (authConfig.devMode ? devMemberId : "");
+
+  useEffect(() => {
+    get("/api/auth/config")
+      .then((c) => setAuthConfig({ loaded: true, devMode: Boolean(c?.dev_mode) }))
+      .catch(() => setAuthConfig({ loaded: true, devMode: false }));
   }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      setSessionReady(true);
+      return;
+    }
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setSession(data?.session || null);
+      setSessionReady(true);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_evt, nextSession) => {
+      setSession(nextSession || null);
+      if (!nextSession) setAuthUser(null);
+    });
+    return () => {
+      active = false;
+      sub?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    setAuthHeaderProvider(() => {
+      if (session?.access_token) {
+        return { Authorization: `Bearer ${session.access_token}` };
+      }
+      if (authConfig.devMode) {
+        return { "X-Dev-Member-Id": devMemberId };
+      }
+      return {};
+    });
+  }, [session, authConfig.devMode, devMemberId]);
 
   const toast = useCallback((text, action) => setToastMsg({ text, action, n: Date.now() }), []);
   useEffect(() => {
@@ -50,11 +94,46 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastMsg]);
 
+  useEffect(() => {
+    if (!session?.access_token) {
+      setAuthUser(null);
+      return;
+    }
+    let cancelled = false;
+    get("/api/auth/me")
+      .then((m) => {
+        if (cancelled) return;
+        setAuthUser(m);
+        if (m.is_new) {
+          toast(`Welcome to Waypoint, ${m.name.split(" ")[0]}!`);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) toast(err.message || "Could not verify your session.");
+      });
+    return () => { cancelled = true; };
+  }, [session?.access_token, toast]);
+
+  const setMemberId = useCallback((id) => {
+    if (!canSwitchDemo) return;
+    setDevMemberIdRaw(id);
+    try { localStorage.setItem("wp_member", id); } catch { /* private mode: fine */ }
+  }, [canSwitchDemo]);
+
+  const signOut = useCallback(async () => {
+    setSheet(null);
+    if (supabase) await supabase.auth.signOut();
+    setAuthUser(null);
+    setSession(null);
+    setTab("home");
+  }, []);
+
   // refs so the WebSocket callback always sees the current tab/member without reconnecting
   const live = useRef({});
   const onNewDecision = useCallback((d) => {
-    const { tab, memberId, members } = live.current;
+    const { tab, memberId, members, canSwitchDemo } = live.current;
     if (d.member_id !== memberId) {
+      if (!canSwitchDemo) return;
       const m = (members || []).find((x) => x.id === d.member_id);
       toast(`${m ? m.name.split(" ")[0] : d.member_id} has a new alert`, { label: "View", run: () => setMemberId(d.member_id) });
       return;
@@ -63,8 +142,10 @@ export default function App() {
     setUnread((u) => ({ home: tab === "home" ? 0 : u.home + 1, chat: tab === "chat" ? 0 : u.chat + 1 }));
   }, [toast, setMemberId]);
 
-  const data = useLive(onNewDecision);
-  live.current = { tab, memberId, members: data.members };
+  const liveEnabled = authConfig.loaded && sessionReady && (signedIn ? Boolean(authUser?.id) : authConfig.devMode);
+  const scopeKey = signedIn ? (authUser?.id || "") : (authConfig.devMode ? "dev" : "");
+  const data = useLive(onNewDecision, liveEnabled, scopeKey);
+  live.current = { tab, memberId, members: data.members, canSwitchDemo };
 
   const go = useCallback((id, params) => {
     setTab(id);
@@ -78,7 +159,7 @@ export default function App() {
   // PayPal sends the member back here after the consent screen
   const returned = useRef(false);
   useEffect(() => {
-    if (returned.current) return;
+    if (!liveEnabled || !memberId || returned.current) return;
     const path = window.location.pathname;
     if (path !== "/payment/vault-success" && path !== "/payment/vault-cancel") return;
     returned.current = true;
@@ -95,11 +176,12 @@ export default function App() {
         window.dispatchEvent(new Event("paypal-saved"));
       })
       .catch((e) => toast(e.message));
-  }, [go, toast, memberId]);
+  }, [liveEnabled, go, toast, memberId]);
 
   // PayPal checkout return: authorize the approved order (do not capture).
   const checkoutReturned = useRef(false);
   useEffect(() => {
+    if (!liveEnabled || !memberId) return;
     const path = window.location.pathname;
     if (path !== "/payment/success" && path !== "/payment/cancel") return;
     if (checkoutReturned.current) return;
@@ -120,42 +202,63 @@ export default function App() {
         window.dispatchEvent(new Event("payment-updated"));
       })
       .catch((e) => toast(e.message || "Payment authorization failed."));
-  }, [go, toast]);
+  }, [liveEnabled, memberId, go, toast]);
 
 
   const openSheet = useCallback((title, node) => setSheet({ title, node }), []);
   const closeSheet = useCallback(() => setSheet(null), []);
-  const me = data.members.find((m) => m.id === memberId);
+  const me = data.members.find((m) => m.id === memberId) || (signedIn ? authUser : null);
 
   const openAccounts = useCallback(
-    () => setSheet({
-      title: "Switch account",
-      node: (
-        <ul className="accounts">
-          {data.members.map((m) => (
-            <li key={m.id}>
-              <button onClick={() => { setMemberId(m.id); setSheet(null); }} aria-current={m.id === memberId}>
-                <Avatar m={m} />
-                <span><b>{m.name}</b><small>{m.budget_level} budget · {m.home_city}</small></span>
-                {m.id === memberId && <Icon name="check" size={18} />}
+    () => {
+      if (!canSwitchDemo) return;
+      setSheet({
+        title: "Switch account",
+        node: (
+          <ul className="accounts">
+            {data.members.map((m) => (
+              <li key={m.id}>
+                <button onClick={() => { setMemberId(m.id); setSheet(null); }} aria-current={m.id === memberId}>
+                  <Avatar m={m} />
+                  <span><b>{m.name}</b><small>{m.budget_level} budget · {m.home_city}</small></span>
+                  {m.id === memberId && <Icon name="check" size={18} />}
+                </button>
+              </li>
+            ))}
+            <li>
+              <button className="addrow" onClick={() => setSheet({ title: "Add account", node: <AddAccount /> })}>
+                <span className="avatar">+</span><span><b>Add account</b><small>New member with a starter trip</small></span>
               </button>
             </li>
-          ))}
-          <li>
-            <button className="addrow" onClick={() => setSheet({ title: "Add account", node: <AddAccount /> })}>
-              <span className="avatar">+</span><span><b>Add account</b><small>New member with a starter trip</small></span>
-            </button>
-          </li>
-        </ul>
-      ),
-    }),
-    [data.members, memberId, setMemberId]
+          </ul>
+        ),
+      });
+    },
+    [canSwitchDemo, data.members, memberId, setMemberId]
   );
-  const openDemo = useCallback(() => setSheet({ title: "Demo controls", node: <DemoPanel /> }), []);
+  const openDemo = useCallback(() => {
+    if (authConfig.devMode) setSheet({ title: "Demo controls", node: <DemoPanel /> });
+  }, [authConfig.devMode]);
 
   const ctx = useMemo(
-    () => ({ ...data, memberId, setMemberId, openSheet, closeSheet, toast, go, exploreTarget, openDemo, openAccounts, desktop }),
-    [data, memberId, setMemberId, openSheet, closeSheet, toast, go, exploreTarget, openDemo, openAccounts, desktop]
+    () => ({
+      ...data,
+      memberId,
+      setMemberId,
+      openSheet,
+      closeSheet,
+      toast,
+      go,
+      exploreTarget,
+      openDemo,
+      openAccounts,
+      desktop,
+      devMode: authConfig.devMode,
+      canSwitchDemo,
+      signedIn,
+      signOut,
+    }),
+    [data, memberId, setMemberId, openSheet, closeSheet, toast, go, exploreTarget, openDemo, openAccounts, desktop, authConfig.devMode, canSwitchDemo, signedIn, signOut]
   );
 
   useEffect(() => {
@@ -164,8 +267,20 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  if (!authConfig.loaded || !sessionReady || (signedIn && !authUser)) {
+    return (
+      <main className="auth-shell">
+        <div className="auth-card auth-loading">Loading Waypoint...</div>
+      </main>
+    );
+  }
+
+  if (!authConfig.devMode && !signedIn) {
+    return <AuthScreen />;
+  }
+
   const myTrips = data.trips.filter((t) => t.member.id === memberId);
-  const others = data.members.filter((m) => m.id !== memberId);
+  const others = canSwitchDemo ? data.members.filter((m) => m.id !== memberId) : [];
   return (
     <UI.Provider value={ctx}>
       <div className={"app " + (desktop ? "desk" : "mob")}>
@@ -180,10 +295,15 @@ export default function App() {
               </button>
             ))}
             <div className="grow" />
-            {!rail && (
+            {authConfig.devMode && !rail && (
               <button className="nav" onClick={openDemo} aria-label="Demo controls"><Icon name="flask" size={26} /><span className="lbl">Demo controls</span></button>
             )}
-            <button className="nav" onClick={openAccounts} aria-label="Switch account"><Icon name="swap" size={26} /><span className="lbl">Switch account</span></button>
+            {canSwitchDemo && (
+              <button className="nav" onClick={openAccounts} aria-label="Switch account"><Icon name="swap" size={26} /><span className="lbl">Switch account</span></button>
+            )}
+            {signedIn && (
+              <button className="nav" onClick={signOut} aria-label="Sign out"><Icon name="close" size={26} /><span className="lbl">Sign out</span></button>
+            )}
           </aside>
         )}
 
@@ -192,8 +312,14 @@ export default function App() {
             <header className="topbar">
               <div className="brandmark"><Logo size={30} /><b>Waypoint</b></div>
               <div className="tools">
-                <button className="icon flask" onClick={openDemo} aria-label="Demo controls"><Icon name="flask" size={22} /></button>
-                <Avatar tag="button" m={me} cls="sm" onClick={openAccounts} aria-label={`Account: ${me ? me.name : ""}. Switch account`} />
+                {authConfig.devMode && (
+                  <button className="icon flask" onClick={openDemo} aria-label="Demo controls"><Icon name="flask" size={22} /></button>
+                )}
+                {canSwitchDemo ? (
+                  <Avatar tag="button" m={me} cls="sm" onClick={openAccounts} aria-label={`Account: ${me ? me.name : ""}. Switch account`} />
+                ) : (
+                  <Avatar tag="button" m={me} cls="sm" onClick={() => go("profile")} aria-label={`Account: ${me ? me.name : ""}`} />
+                )}
               </div>
             </header>
           )}
@@ -235,7 +361,7 @@ export default function App() {
               <div className="racct">
                 <Avatar m={me} cls="lg" />
                 <div><b>{me.name}</b><small>{me.email}</small></div>
-                <button className="link" onClick={openAccounts}>Switch</button>
+                {canSwitchDemo && <button className="link" onClick={openAccounts}>Switch</button>}
               </div>
             )}
 
@@ -257,7 +383,7 @@ export default function App() {
               </div>
             ))}
 
-            <div className="rdemo"><DemoPanel /></div>
+            {authConfig.devMode && <div className="rdemo"><DemoPanel /></div>}
           </aside>
         )}
 

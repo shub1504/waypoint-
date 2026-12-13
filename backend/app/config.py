@@ -11,6 +11,19 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 
+# --- Environment ----------------------------------------------------------
+APP_ENV = (os.getenv("APP_ENV") or "production").strip().lower() or "production"
+IS_DEV = APP_ENV == "development"
+IS_PROD = not IS_DEV
+
+# --- Supabase Auth --------------------------------------------------------
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_JWT_SECRET = (os.getenv("SUPABASE_JWT_SECRET") or "").strip()
+SUPABASE_JWT_AUD = (os.getenv("SUPABASE_JWT_AUD") or "authenticated").strip()
+SUPABASE_ISSUER = f"{SUPABASE_URL}/auth/v1" if SUPABASE_URL else ""
+SUPABASE_JWKS_URL = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json" if SUPABASE_URL else ""
+USE_SUPABASE = bool(SUPABASE_URL or SUPABASE_JWT_SECRET)
+
 # --- Database -------------------------------------------------------------
 # Local default: SQLite file. For Azure SQL use (see azure/README.md):
 #   mssql+pyodbc://USER:PASSWORD@SERVER.database.windows.net:1433/waypoint

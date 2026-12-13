@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { KIND_ICON, STATUS, ago, get, inr, post } from "../api.js";
+import { KIND_ICON, STATUS, ago, authHeaders, get, inr, post } from "../api.js";
 import { useUI } from "../ui.js";
 import { createWavRecorder } from "../utils/audioRecorder.js";
 import { Icon } from "./Icons.jsx";
@@ -71,7 +71,7 @@ function getThreadId(memberId) {
 async function streamAgent(path, body, handlers) {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+    headers: { "Content-Type": "application/json", "Accept": "text/event-stream", ...authHeaders() },
     body: JSON.stringify(body)
   });
   if (!response.ok) {

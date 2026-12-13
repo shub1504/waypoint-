@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
+from .config import IS_DEV
 from .graph import shutdown, startup
 
 
@@ -39,6 +40,9 @@ app = FastAPI(
     version="1.0.0",
     description="Async, durable, human-approved travel planning API.",
     lifespan=lifespan,
+    docs_url="/docs" if IS_DEV else None,
+    redoc_url="/redoc" if IS_DEV else None,
+    openapi_url="/openapi.json" if IS_DEV else None,
 )
 app.add_middleware(
     CORSMiddleware,

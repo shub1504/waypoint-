@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "ag-grid-react": "^36.2.0",
     "lottie-react": "^3.1.2",
     "motion": "^14.9.0",

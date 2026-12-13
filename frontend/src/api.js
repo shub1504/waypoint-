@@ -1,7 +1,19 @@
 export const inr = (n) => (n == null ? "–" : "₹" + Math.round(n).toLocaleString("en-IN"));
 
+let _headerProvider = () => ({});
+export function setAuthHeaderProvider(fn) {
+  _headerProvider = typeof fn === "function" ? fn : () => ({});
+}
+export function authHeaders() {
+  return _headerProvider() || {};
+}
+
 export async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const { headers: extraHeaders, ...rest } = opts;
+  const r = await fetch(path, {
+    ...rest,
+    headers: { "Content-Type": "application/json", ...authHeaders(), ...(extraHeaders || {}) },
+  });
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));
     throw new Error(e.detail || r.statusText);

@@ -3628,3 +3628,110 @@ button.rrow:hover { box-shadow: 0 0 0 2px var(--accent); }
 }
 /* ===== END GNANI VOICE FEATURES ===== */
 
+/* ===== SUPABASE AUTH SCREEN ===== */
+.auth-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--bg);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 410px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 28px 24px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-loading {
+  text-align: center;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.auth-brand h1 {
+  margin: 0;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+
+.auth-google {
+  width: 100%;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px solid var(--line2);
+  font-weight: 600;
+  padding: 12px;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.auth-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.auth-actions .btn {
+  flex: 1;
+}
+
+.auth-alert {
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  margin: 0;
+}
+
+.auth-alert.ok {
+  background: var(--good-bg);
+  color: var(--good);
+}
+
+.auth-alert.err {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+/* ===== END SUPABASE AUTH SCREEN ===== */
+

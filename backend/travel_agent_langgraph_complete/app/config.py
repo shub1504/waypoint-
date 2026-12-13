@@ -5,6 +5,10 @@ from dotenv import dotenv_values
 _backend_env = dotenv_values(Path(__file__).resolve().parents[2] / ".env")
 _local_env = {**_backend_env, **dotenv_values(Path(__file__).resolve().parents[1] / ".env")}
 
+APP_ENV = (os.getenv("APP_ENV") or _local_env.get("APP_ENV") or "production").strip().lower() or "production"
+IS_DEV = APP_ENV == "development"
+IS_PROD = not IS_DEV
+
 _RAW_MODEL = os.getenv("MODEL_NAME") or os.getenv("GEMINI_MODEL") or _local_env.get("MODEL_NAME") or _local_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 MODEL_NAME = "gemini-3.5-flash-lite" if _RAW_MODEL == "3.5-flash-lite" else _RAW_MODEL
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or _local_env.get("GOOGLE_API_KEY") or _local_env.get("GEMINI_API_KEY")
