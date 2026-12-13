@@ -422,7 +422,7 @@ export default function Chat() {
 
           streamDone = true;
           if (!receivedAudio) throw new Error("No audio chunks received");
-          console.info(`[TTS] piece #${orderNum} status=${resp.status} bytes=${totalAudioBytes} text=${JSON.stringify(replyText)}`);
+          console.info(`[TTS] piece #${orderNum} status=${resp.status} bytes=${totalAudioBytes}`);
           if (activeCount <= 0) finishClip();
           await playbackDone;
           return;
@@ -461,7 +461,7 @@ export default function Chat() {
         throw new Error(err.detail || `Speech playback failed (${resp.status})`);
       }
       const blob = await resp.blob();
-      console.info(`[TTS-fallback] piece #${orderNum} status=${resp.status} bytes=${blob.size} text=${JSON.stringify(replyText)}`);
+      console.info(`[TTS-fallback] piece #${orderNum} status=${resp.status} bytes=${blob.size}`);
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const audio = new Audio(url);

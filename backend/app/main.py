@@ -878,9 +878,8 @@ async def _process_chat_turn(body: ChatIn, current_mid: str, *, raw_only: bool =
     out["language"] = detected_lang
     out["reply_language"] = detected_lang
     log.info(
-        "Chat turn | transcript=%r | router=%s | reply_language=%s | time_to_first_text_ms=%.1f",
-        body.text,
-        out.get("router_output"),
+        "Chat turn | route=%s | reply_language=%s | time_to_first_text_ms=%.1f",
+        (out.get("router_output") or {}).get("route"),
         detected_lang,
         ttft_ms,
     )
@@ -911,6 +910,7 @@ async def _process_chat_turn_raw(body: ChatIn, current_mid: str) -> dict:
     )
 
     # 2. If router classified as live_search or a limit account_question: compute in code + 1 Gemini writer call
+    ext_payload = {**router_out, "reply_language": reply_lang}
     is_limit_query = route_dec.route == "account_question" and any(
         w in body.text.lower() for w in ("limit", "लिमिट", "ceiling", "cap", "सीमा", "rebook")
     )
@@ -919,7 +919,7 @@ async def _process_chat_turn_raw(body: ChatIn, current_mid: str) -> dict:
             aug_text = body.text
             if route_dec.origin and route_dec.destination:
                 aug_text = f"from {route_dec.origin} to {route_dec.destination} {route_dec.mode or 'transport'} {route_dec.date or ''}"
-            res = chat.reply(s, current_mid, aug_text, history=history_dicts)
+            res = chat.reply(s, current_mid, aug_text, history=history_dicts, extracted=ext_payload)
             return dict(
                 reply=res["reply"],
                 details=res.get("details"),
@@ -950,7 +950,7 @@ async def _process_chat_turn_raw(body: ChatIn, current_mid: str) -> dict:
             log.warning("Agent chat failed, using rules fallback: %s", e)
 
     with session_scope() as s:
-        res = chat.reply(s, current_mid, body.text, history=history_dicts)
+        res = chat.reply(s, current_mid, body.text, history=history_dicts, extracted=ext_payload)
         return dict(
             reply=res["reply"],
             details=res.get("details"),
@@ -1034,27 +1034,30 @@ async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_memb
 
 
 class SpeakIn(BaseModel):
-    member_id: str = Field(min_length=1, max_length=20)
+    member_id: str | None = Field(default=None, min_length=1, max_length=20)
     text: str = Field(min_length=1, max_length=8000)
     language: str | None = Field(default=None, max_length=32)
     voice: str | None = Field(default=None, max_length=40)
 
 
-def _require_member(member_id: str) -> None:
-    with session_scope() as s:
-        if s.get(Member, member_id) is None:
-            raise HTTPException(404, "Unknown member")
+def _verify_optional_member_id(member_id: str | None, current_mid: str) -> None:
+    if member_id is not None:
+        with session_scope() as s:
+            auth.require_owned(s, Member, member_id, current_mid)
 
 
-@app.post("/api/transcribe")
+@app.post("/api/transcribe", dependencies=[Depends(ratelimit.rate_limit("voice_stt", 20, 60))])
 async def transcribe_voice(
     audio_file: UploadFile = File(...),
-    member_id: str = Form(...),
+    member_id: str | None = Form(default=None),
     language_code: str = Form(voice.DEFAULT_STT_LANGUAGE),
+    current_mid: str = Depends(auth.current_member_id),
 ):
-    """Transcribe a WAV audio clip (max 30s) via Gnani Prisma v3.0."""
-    _require_member(member_id)
-    audio_bytes = await audio_file.read()
+    """Transcribe a WAV audio clip (max 30s / 10 MB) via Gnani Prisma v3.0."""
+    _verify_optional_member_id(member_id, current_mid)
+    audio_bytes = await audio_file.read(voice.MAX_AUDIO_BYTES + 1)
+    if len(audio_bytes) > voice.MAX_AUDIO_BYTES:
+        raise HTTPException(413, "Audio file is too large (max 10 MB).")
     try:
         return await voice.transcribe_audio(
             audio_bytes,
@@ -1065,10 +1068,10 @@ async def transcribe_voice(
         raise HTTPException(e.status_code, str(e))
 
 
-@app.post("/api/speak")
-async def speak_voice(body: SpeakIn):
+@app.post("/api/speak", dependencies=[Depends(ratelimit.rate_limit("voice_tts", 30, 60))])
+async def speak_voice(body: SpeakIn, current_mid: str = Depends(auth.current_member_id)):
     """Synthesize speech from a bot reply via Gnani Timbre v3.0."""
-    _require_member(body.member_id)
+    _verify_optional_member_id(body.member_id, current_mid)
     try:
         audio_bytes, media_type = await voice.synthesize_speech(
             body.text,
@@ -1080,10 +1083,10 @@ async def speak_voice(body: SpeakIn):
         raise HTTPException(e.status_code, str(e))
 
 
-@app.post("/api/speak/stream")
-async def speak_voice_stream(body: SpeakIn):
+@app.post("/api/speak/stream", dependencies=[Depends(ratelimit.rate_limit("voice_tts", 30, 60))])
+async def speak_voice_stream(body: SpeakIn, current_mid: str = Depends(auth.current_member_id)):
     """Stream TTS audio chunks via SSE from Gnani Timbre v3.0."""
-    _require_member(body.member_id)
+    _verify_optional_member_id(body.member_id, current_mid)
     # Validate text, language, and key upfront so HTTP 400/422/503 are returned before streaming
     if not (body.text or "").strip():
         raise HTTPException(400, "Nothing to speak.")
