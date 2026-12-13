@@ -49,8 +49,21 @@ RAILRADAR_API_KEY = os.getenv("RAILRADAR_API_KEY", "")
 HASDATA_API_KEY = os.getenv("HASDATA_API_KEY", "")
 USE_LIVE_DATA = os.getenv("USE_LIVE_DATA", "false").lower() in ("true", "1", "yes")
 
-# --- CORS (React dev server) ---------------------------------------------
-CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+# LangSmith tracing stays OFF by default unless both explicitly enabled and an API key is provided.
+LANGSMITH_API_KEY = (os.getenv("LANGSMITH_API_KEY") or "").strip()
+LANGSMITH_TRACING = (
+    os.getenv("LANGSMITH_TRACING", "false").strip().lower() in ("true", "1", "yes")
+    and bool(LANGSMITH_API_KEY)
+)
+os.environ["LANGSMITH_TRACING"] = "true" if LANGSMITH_TRACING else "false"
+os.environ["LANGCHAIN_TRACING_V2"] = os.environ["LANGSMITH_TRACING"]
+
+# --- CORS (exact origins only, never '*') ---------------------------------
+CORS_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip() and o.strip() != "*"
+]
 
 # --- PayPal (Sandbox only) -----------------------------------------------
 PAYPAL_CLIENT_ID = os.getenv("PAYPAL_CLIENT_ID", "")

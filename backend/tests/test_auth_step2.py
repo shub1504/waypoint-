@@ -165,6 +165,10 @@ def test_postgres_url_normalization_and_rls_statements():
     assert url.startswith("postgresql+psycopg://")
     assert "sslmode=require" in url
 
+    # Password with unencoded '@' must be encoded so host resolution does not split inside password
+    url_at = db.normalize_database_url("postgresql://postgres.abc:my@pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres")
+    assert url_at.startswith("postgresql+psycopg://postgres.abc:my%40pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres")
+
     stmts = db.rls_statements()
     assert len(stmts) == len(db.APP_TABLES)
     for table in ("members", "trips", "bookings", "payments", "vault_tokens"):

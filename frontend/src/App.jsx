@@ -1,7 +1,7 @@
 //App.jsx
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { get, inr, post, setAuthHeaderProvider } from "./api.js";
+import { get, inr, post, setAuthHeaderProvider, setWsAuthProvider } from "./api.js";
 import { useLive } from "./live.js";
 import { useMedia } from "./useMedia.js";
 import { supabase } from "./supabase.js";
@@ -85,6 +85,15 @@ export default function App() {
       }
       return {};
     });
+    setWsAuthProvider(() => {
+      if (session?.access_token) {
+        return { type: "auth", token: session.access_token };
+      }
+      if (authConfig.devMode) {
+        return { type: "auth", dev_member_id: devMemberId };
+      }
+      return null;
+    });
   }, [session, authConfig.devMode, devMemberId]);
 
   const toast = useCallback((text, action) => setToastMsg({ text, action, n: Date.now() }), []);
@@ -143,7 +152,7 @@ export default function App() {
   }, [toast, setMemberId]);
 
   const liveEnabled = authConfig.loaded && sessionReady && (signedIn ? Boolean(authUser?.id) : authConfig.devMode);
-  const scopeKey = signedIn ? (authUser?.id || "") : (authConfig.devMode ? "dev" : "");
+  const scopeKey = signedIn ? (authUser?.id || "") : (authConfig.devMode ? `dev:${devMemberId}` : "");
   const data = useLive(onNewDecision, liveEnabled, scopeKey);
   live.current = { tab, memberId, members: data.members, canSwitchDemo };
 

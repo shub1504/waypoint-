@@ -166,3 +166,11 @@ class VaultSetup(Base):
     member_id: Mapped[str] = mapped_column(String(20))
     status: Mapped[str] = mapped_column(String(12), default="PENDING")  # PENDING | DONE
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ChatThread(Base):
+    """Binds a travel-agent / chat thread_id permanently to the member who created it."""
+    __tablename__ = "chat_threads"
+    thread_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    member_id: Mapped[str] = mapped_column(String(20), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
