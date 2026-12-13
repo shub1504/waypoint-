@@ -410,12 +410,13 @@ def test_live_search_templates_skip_second_llm_call(client, monkeypatch):
     r_hi = client.post("/api/chat", json={"member_id": "M001", "text": "मुझे कल दिल्ली से मुंबई जाना है"})
     assert r_hi.status_code == 200
     assert "Punjab Mail (12138)" in r_hi.json()["reply"]
-    assert "departure" in r_hi.json()["reply"]
-    assert "arrival" in r_hi.json()["reply"]
+    assert "departure" in r_hi.json()["speech_text"].lower()
+    assert "arrival" in r_hi.json()["reply"].lower()
 
     r_hn = client.post("/api/chat", json={"member_id": "M001", "text": "Delhi se Mumbai kal train"})
     assert r_hn.status_code == 200
-    assert "mil rahi hain" in r_hn.json()["reply"]
+    assert "Punjab Mail (12138)" in r_hn.json()["reply"]
+    assert "trains hain" in r_hn.json()["speech_text"] or "mil rahi hain" in r_hn.json()["speech_text"]
     assert "1544 km" in r_hn.json()["reply"]
 
 
@@ -478,8 +479,9 @@ def test_booking_speech_one_trip_and_cost_flag(client):
     assert r.status_code == 200
     body = r.json()
     assert "reply_text" in body
-    assert "speech_text" not in body
-    sp = body["reply_text"]
+    assert "display_text" in body
+    assert "speech_text" in body
+    sp = body["speech_text"]
     assert "Ujjain darshan trip has 3 bookings" in sp
     assert "Delhi" in sp and "Indore" in sp and "New Delhi" in sp
     assert "First," in sp and "then" in sp and "for the return," in sp
@@ -491,7 +493,7 @@ def test_booking_speech_one_trip_and_cost_flag(client):
     # When user asks about cost in Hinglish
     r_cost = client.post("/api/chat", json={"member_id": "M001", "text": "meri bookings aur kitna cost hai dikhao"})
     assert r_cost.status_code == 200
-    sp_hn = r_cost.json()["reply_text"]
+    sp_hn = r_cost.json()["speech_text"]
     assert r_cost.json()["reply_language"] == "hi-en"
     assert "Ujjain darshan trip mein 3 bookings" in sp_hn
     assert "₹4,200" in sp_hn
@@ -549,16 +551,16 @@ def test_single_writer_details_card_and_timeout_fallback(client, monkeypatch):
     body = r.json()
     assert body["details"]["title"] == "Your active bookings"
     assert len(body["details"]["items"]) == 3
-    assert "T1-FL" not in body["reply_text"]
+    assert "T1-FL" not in body["speech_text"]
     assert "T1-FL" in body["details"]["items"][0]["label"]
 
-    # Stream endpoint also returns details + reply_text (no speech_text)
+    # Stream endpoint also returns details + display_text + speech_text
     r_stream = client.post("/api/chat/stream", json={"member_id": "M001", "text": "Show my bookings"})
     assert r_stream.status_code == 200
     assert "event: token" in r_stream.text
     assert '"details":' in r_stream.text
     assert '"reply_text":' in r_stream.text
-    assert '"speech_text":' not in r_stream.text
+    assert '"speech_text":' in r_stream.text
 
     # Timeout/error fallback in write_final_reply returns short fixed message
     monkeypatch.setattr(config, "GEMINI_API_KEY", "fake-key")

@@ -720,46 +720,417 @@ def _short_fixed_fallback(reply_language: str) -> str:
     return "Sorry, I couldn't process that right now. Please try again."
 
 
-def _writer_system_prompt(reply_language: str) -> str:
+def _sanitize_speech_text(text: str) -> str:
+    """Clean text for TTS: strip markdown, booking IDs, URLs, arrows, and JSON."""
+    out = _sanitize_plain_reply(text)
+    if not out:
+        return ""
+    # Strip booking-like IDs such as (T1-FL), T1-FL, B-101, M001
+    out = re.sub(r"\(\s*[A-Z]{1,3}\d+[-_][A-Z0-9]+\s*\)", "", out)
+    out = re.sub(r"\b[A-Z]{1,3}\d+[-_][A-Z0-9]+\b", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+_STRUCTURED_KINDS = {
+    "live_trains",
+    "live_flights",
+    "train_status",
+    "bookings",
+    "auto_rebook_limit",
+    "budget",
+    "decision",
+    "settings",
+}
+
+
+def _na(val: Any) -> str:
+    if val is None:
+        return "Not available"
+    s = str(val).strip()
+    return s if s and s.upper() != "N/A" else "Not available"
+
+
+def _fmt_inr(val: Any) -> str:
+    if val is None or val == "":
+        return "Not available"
+    try:
+        return f"₹{round(float(val)):,}"
+    except (TypeError, ValueError):
+        return _na(val)
+
+
+def _cell(val: Any) -> str:
+    """Escape pipes and newlines for Markdown table cells."""
+    return _na(val).replace("|", "/").replace("\n", " ")
+
+
+def build_structured_display_text(structured_data: dict, intro: str = "") -> str:
+    """Build deterministic Markdown headings/tables/lists from structured_data."""
+    if not isinstance(structured_data, dict):
+        return intro.strip()
+    data = enrich_with_city_names(structured_data)
+    kind = data.get("kind")
+    parts: list[str] = []
+    if intro and intro.strip():
+        parts.append(intro.strip())
+
+    if kind == "live_trains":
+        orig = data.get("origin_city") or data.get("origin") or "Origin"
+        dest = data.get("destination_city") or data.get("destination") or "Destination"
+        date_str = data.get("date") or ""
+        heading = f"### Trains: {orig} to {dest}" + (f" ({date_str})" if date_str else "")
+        trains = data.get("trains") or []
+        has_status = any(t.get("running_status") for t in trains)
+        headers = ["Train", "Number", "Source", "Destination", "Departure", "Arrival", "Duration", "Distance", "Date"]
+        if has_status:
+            headers.append("Running Status")
+        rows = [
+            "| " + " | ".join(headers) + " |",
+            "| " + " | ".join(["---"] * len(headers)) + " |",
+        ]
+        for t in trains:
+            arr = _na(t.get("arrival_time"))
+            day_s = (t.get("day_str") or "").strip()
+            if arr != "Not available" and day_s:
+                arr = f"{arr} {day_s}" if day_s.startswith("(") else f"{arr} ({day_s})"
+            row = [
+                _cell(t.get("name") or t.get("title")),
+                _cell(t.get("train_number")),
+                _cell(t.get("origin_city") or t.get("origin")),
+                _cell(t.get("destination_city") or t.get("destination")),
+                _cell(t.get("departure_time")),
+                _cell(arr),
+                _cell(t.get("duration")),
+                _cell(t.get("distance_label")),
+                _cell(date_str or t.get("date")),
+            ]
+            if has_status:
+                row.append(_cell(t.get("running_status")))
+            rows.append("| " + " | ".join(row) + " |")
+        parts.append(heading + "\n\n" + "\n".join(rows))
+        parts.append("*Note: Live fares and seat availability are not provided here; please check IRCTC.*")
+
+    elif kind == "live_flights":
+        orig = data.get("origin_city") or data.get("origin") or "Origin"
+        dest = data.get("destination_city") or data.get("destination") or "Destination"
+        date_str = data.get("date") or ""
+        heading = f"### Flights: {orig} to {dest}" + (f" ({date_str})" if date_str else "")
+        flights = data.get("flights") or []
+        headers = ["Airline", "Flight", "Source", "Destination", "Departure", "Arrival", "Duration", "Stops", "Fare"]
+        rows = [
+            "| " + " | ".join(headers) + " |",
+            "| " + " | ".join(["---"] * len(headers)) + " |",
+        ]
+        for f in flights:
+            row = [
+                _cell(f.get("airline") or f.get("name")),
+                _cell(f.get("flight_number") or f.get("id")),
+                _cell(f.get("origin_city") or f.get("origin")),
+                _cell(f.get("destination_city") or f.get("destination")),
+                _cell(f.get("departure_time")),
+                _cell(f.get("arrival_time")),
+                _cell(f.get("duration")),
+                _cell(f.get("stops_label")),
+                _cell(_fmt_inr(f.get("price")) if f.get("price") is not None else None),
+            ]
+            rows.append("| " + " | ".join(row) + " |")
+        parts.append(heading + "\n\n" + "\n".join(rows))
+
+    elif kind == "train_status":
+        num = _na(data.get("train_number"))
+        name = _na(data.get("train_name"))
+        delay_min = data.get("delay_min")
+        delay_str = "On time" if delay_min == 0 else (f"{delay_min} min late" if delay_min is not None else "Not available")
+        parts.append(
+            f"### Train {num} ({name})\n\n"
+            f"- **Running Status:** {_na(data.get('status'))}\n"
+            f"- **Delay:** {delay_str}\n"
+            f"- **Current Station:** {_na(data.get('current_station'))}"
+        )
+
+    elif kind == "bookings":
+        trips = data.get("trips") or []
+        all_rows = []
+        for t in trips:
+            t_title = _na(t.get("title"))
+            for b in t.get("bookings") or []:
+                route = (
+                    f"{_na(b.get('origin_city') or b.get('origin'))} to {_na(b.get('destination_city') or b.get('destination'))}"
+                    if b.get("origin") or b.get("destination")
+                    else _na(b.get("hotel_area"))
+                )
+                all_rows.append([
+                    _cell(t_title),
+                    _cell((b.get("kind") or "").title()),
+                    _cell(b.get("label")),
+                    _cell(route),
+                    _cell(b.get("payment_type")),
+                    _cell(_fmt_inr(b.get("amount"))),
+                    _cell(_fmt_inr(b.get("auto_rebook_limit_inr"))),
+                ])
+        if not all_rows:
+            parts.append("### Your Active Bookings\n\nYou have no active bookings right now.")
+        else:
+            headers = ["Trip", "Type", "Booking", "Route / Area", "Payment", "Amount", "Auto-Rebook Limit"]
+            rows = [
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join(["---"] * len(headers)) + " |",
+            ] + ["| " + " | ".join(r) + " |" for r in all_rows]
+            parts.append("### Your Active Bookings\n\n" + "\n".join(rows))
+
+    elif kind == "auto_rebook_limit":
+        allowed = "ON" if data.get("auto_rebook_allowed") else "OFF"
+        level = _na(data.get("budget_level"))
+        p_mult = data.get("prepaid_multiplier")
+        pa_mult = data.get("pay_later_multiplier")
+        summary = (
+            f"### Auto-Rebook Limits\n\n"
+            f"- **Auto-rebooking:** {allowed}\n"
+            f"- **Budget profile:** {level} ({p_mult}x prepaid, {pa_mult}x pay-later)"
+        )
+        b_list = data.get("bookings") or []
+        if b_list:
+            headers = ["Booking", "Type", "Payment", "Paid", "Auto-Rebook Limit"]
+            rows = [
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join(["---"] * len(headers)) + " |",
+            ]
+            for b in b_list:
+                rows.append("| " + " | ".join([
+                    _cell(b.get("label")),
+                    _cell((b.get("kind") or "").title()),
+                    _cell(b.get("payment")),
+                    _cell(_fmt_inr(b.get("paid_amount_inr"))),
+                    _cell(_fmt_inr(b.get("auto_rebook_limit_inr"))),
+                ]) + " |")
+            summary += "\n\n" + "\n".join(rows)
+        parts.append(summary)
+
+    elif kind == "budget":
+        trips = data.get("trips") or []
+        if not trips:
+            parts.append("### Trip Budgets\n\nYou have no trips yet.")
+        else:
+            headers = ["Trip", "Committed", "Original Budget", "Remaining", "Trip Pool"]
+            rows = [
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join(["---"] * len(headers)) + " |",
+            ]
+            for t in trips:
+                rows.append("| " + " | ".join([
+                    _cell(t.get("title")),
+                    _cell(_fmt_inr(t.get("spent_inr"))),
+                    _cell(_fmt_inr(t.get("envelope_inr"))),
+                    _cell(_fmt_inr(t.get("remaining_inr"))),
+                    _cell(_fmt_inr(t.get("pool_credit_inr"))),
+                ]) + " |")
+            parts.append("### Trip Budgets\n\n" + "\n".join(rows))
+
+    elif kind == "decision":
+        if not data.get("has_decision"):
+            parts.append("### Latest Disruption Decision\n\nNothing has been disrupted yet, so there is no decision to explain.")
+        else:
+            parts.append(
+                f"### Latest Disruption Decision\n\n"
+                f"- **Selected option:** {_na(data.get('chosen_label'))}\n"
+                f"- **Category:** {_na(data.get('decision_kind'))}\n"
+                f"- **Amount:** {_fmt_inr(data.get('chosen_amount_inr'))}\n"
+                f"- **Reasoning:** {_na(data.get('reasoning'))}"
+            )
+
+    elif kind == "settings":
+        parts.append(
+            f"### Preferences\n\n"
+            f"- **Auto-rebook:** {'ON' if data.get('auto_rebook') else 'OFF'}\n"
+            f"- **Budget comfort:** {_na(data.get('budget_level'))}\n"
+            f"- **Alert channel:** {_na(data.get('alert_channel'))}"
+        )
+
+    return "\n\n".join(p for p in parts if p).strip()
+
+
+def build_structured_speech_fallback(
+    structured_data: dict,
+    reply_language: str,
+    fallback_text: str = "",
+) -> str:
+    """Deterministic 2-4 sentence conversational speech_text fallback when Gemini is offline."""
+    lang = reply_language or "en-IN"
+    data = enrich_with_city_names(structured_data or {})
+    kind = data.get("kind")
+
+    if kind == "live_trains":
+        trains = data.get("trains") or []
+        total = data.get("total_count") or len(trains)
+        orig = data.get("origin_city") or data.get("origin") or "origin"
+        dest = data.get("destination_city") or data.get("destination") or "destination"
+        top = trains[:3]
+        bits = [
+            f"{t.get('name', 'Train')} departing at {t.get('departure_time', 'unknown time')} and arriving at {t.get('arrival_time', 'unknown time')}"
+            for t in top
+        ]
+        more_en = " The other options are on your screen." if total > len(top) else ""
+        more_hi = " बाकी options आपकी screen पर हैं।" if total > len(top) else ""
+        more_hn = " Baaki options aapki screen par hain." if total > len(top) else ""
+        if lang == "hi-IN":
+            return _sanitize_speech_text(f"{orig} से {dest} के लिए earliest departure के हिसाब से top {len(top)} trains हैं: {', '.join(bits)}।{more_hi}")
+        if lang == "hi-en":
+            return _sanitize_speech_text(f"{orig} se {dest} ke liye earliest departure ke hisaab se top {len(top)} trains hain: {', '.join(bits)}.{more_hn}")
+        return _sanitize_speech_text(f"Sorted by earliest departure, here are the top {len(top)} trains from {orig} to {dest}: {'; '.join(bits)}.{more_en}")
+
+    if kind == "live_flights":
+        flights = data.get("flights") or []
+        total = data.get("total_count") or len(flights)
+        orig = data.get("origin_city") or data.get("origin") or "origin"
+        dest = data.get("destination_city") or data.get("destination") or "destination"
+        top = flights[:3]
+        bits = []
+        for f in top:
+            price = f" for {_fmt_inr(f.get('price'))}" if f.get("price") is not None else ""
+            bits.append(f"{f.get('airline', 'Flight')} departing at {f.get('departure_time', 'unknown time')}{price}")
+        more_en = " The other options are on your screen." if total > len(top) else ""
+        more_hi = " बाकी options आपकी screen पर हैं।" if total > len(top) else ""
+        more_hn = " Baaki options aapki screen par hain." if total > len(top) else ""
+        if lang == "hi-IN":
+            return _sanitize_speech_text(f"{orig} से {dest} के लिए best fare के हिसाब से top {len(top)} flights हैं: {', '.join(bits)}।{more_hi}")
+        if lang == "hi-en":
+            return _sanitize_speech_text(f"{orig} se {dest} ke liye best fare ke hisaab se top {len(top)} flights hain: {', '.join(bits)}.{more_hn}")
+        return _sanitize_speech_text(f"Sorted by best fare, here are the top {len(top)} flights from {orig} to {dest}: {'; '.join(bits)}.{more_en}")
+
+    if kind == "train_status":
+        num = data.get("train_number", "")
+        name = data.get("train_name", f"Train {num}")
+        delay_min = data.get("delay_min", 0)
+        station = data.get("current_station", "in transit")
+        if lang == "hi-IN":
+            d_txt = "time पर चल रही है" if delay_min == 0 else f"{delay_min} minutes delay से चल रही है"
+            return _sanitize_speech_text(f"Train {num} {name} अभी {d_txt} और {station} के पास है।")
+        if lang == "hi-en":
+            d_txt = "time par chal rahi hai" if delay_min == 0 else f"{delay_min} minutes delay se chal rahi hai"
+            return _sanitize_speech_text(f"Train {num} {name} abhi {d_txt} aur {station} ke paas hai.")
+        d_txt = "running on time" if delay_min == 0 else f"running {delay_min} minutes late"
+        return _sanitize_speech_text(f"Train {num} {name} is {d_txt} and is currently near {station}.")
+
+    if kind == "bookings":
+        return build_bookings_speech_text(
+            data.get("trips") or [],
+            reply_language=lang,
+            include_cost=bool(data.get("include_cost")),
+        )
+
+    cleaned = _sanitize_speech_text(fallback_text)
+    return cleaned or _short_fixed_fallback(lang)
+
+
+def _dual_writer_system_prompt(reply_language: str, has_structured_table: bool) -> str:
     lang_label = (
         "Hinglish (Hindi words written in Latin/English letters)"
         if reply_language == "hi-en"
         else SUPPORTED_LANGUAGES.get(reply_language, "English")
     )
+    if has_structured_table:
+        return (
+            f"You are Waypoint, a helpful Indian travel concierge. Reply in {lang_label}.\n"
+            "Return ONLY valid JSON with two string keys: \"intro\" and \"speech_text\".\n"
+            "RULES for \"intro\" (shown above a detailed table on screen):\n"
+            "- 1 short, clear sentence introducing the results below.\n"
+            "RULES for \"speech_text\" (spoken aloud via TTS):\n"
+            "- 2 to 4 short sentences in everyday conversational language (NOT formal Hindi).\n"
+            "- Keep common travel words in English: train, flight, departure, arrival, delay, booking, station, ticket, cancel, refund.\n"
+            "- NEVER use formal Hindi words like प्रस्थान, आगमन, रेलगाड़ी, or विलंब.\n"
+            "- For lists: mention the top 2 to 3 results with exact times/amounts and say how they were chosen (e.g. earliest departure, lowest fare). "
+            "Say the other options are on the screen ONLY if total_count > 3 or there are more than 3 items.\n"
+            "- For single answers (0 or 1 item, or a single status/limit): state the answer directly, NEVER just say 'check your screen'.\n"
+            "- Convert station/airport codes to city names. NO booking IDs (like T1-FL), NO markdown (*, **, #), NO JSON, NO arrows.\n"
+            "- Use ONLY facts in the provided data. NEVER invent fares, seats, or times."
+        )
     return (
-        f"You are Waypoint, a helpful Indian travel concierge. Write the final reply in {lang_label}.\n"
-        "STRICT RULES:\n"
-        "- Output plain text ONLY, 2 to 4 short sentences. This exact text will be shown in chat AND spoken aloud.\n"
-        "- Everyday conversational tone — NOT formal or textbook Hindi. Keep common travel words in English: "
-        "train, flight, booking, departure, arrival, delay, station, platform, ticket, cancel, refund, payment, confirm.\n"
-        "- NEVER use formal Hindi words like प्रस्थान, आगमन, रेलगाड़ी, or विलंब.\n"
-        "- NO markdown (*, **, #, _), NO bullets, NO arrows (→ or ->), NO booking IDs (like T1-FL), "
-        "and NO raw airport/station codes (like DEL, NDLS, IDR, UJN) — always use city names.\n"
-        "- For bookings in one trip: name the trip once, say how many bookings it has, and state each part of the trip in date order as one journey. "
-        "With multiple trips, finish one before starting the next. Mention amounts ONLY if the user asked about cost.\n"
-        "- For limit questions: if auto-rebooking is off, say auto-rebooking is off. If there are no active bookings, explain the rule using the profile's prepaid and pay-later multipliers (e.g. 1.6x prepaid, 2.5x pay-later). Use only the pre-computed amounts; never do arithmetic and never show internal field names.\n"
-        "- State the actual information directly; NEVER say 'details are on your screen' or refer the user to the screen, and NEVER output JSON or dicts.\n"
-        "- Use ONLY facts in the provided data. NEVER invent fares, seats, or times."
+        f"You are Waypoint, a helpful Indian travel concierge. Reply in {lang_label}.\n"
+        "Return ONLY valid JSON with two string keys: \"display_text\" and \"speech_text\".\n"
+        "RULES for \"display_text\" (shown on screen):\n"
+        "- Clear, complete, professional answer using Markdown headings or lists where useful. Do not pad simple answers.\n"
+        "- Use ONLY facts in the provided data. NEVER invent fares, seats, or times.\n"
+        "RULES for \"speech_text\" (spoken aloud via TTS):\n"
+        "- 2 to 4 short sentences in everyday conversational language (NOT formal Hindi).\n"
+        "- Keep common travel words in English: train, flight, departure, arrival, delay, booking, station, ticket, cancel, refund.\n"
+        "- State the actual answer directly; NEVER say 'check your screen'.\n"
+        "- Convert station/airport codes to city names. NO booking IDs, NO markdown (*, **, #), NO JSON, NO arrows."
     )
 
 
-def _extract_lc_text(resp: Any) -> str:
-    raw_content = getattr(resp, "content", "")
-    if isinstance(raw_content, list):
-        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in raw_content).strip()
-    return str(raw_content or "").strip()
+def _parse_json_object(raw: str) -> dict | None:
+    txt = (raw or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.DOTALL)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+    return None
 
 
-async def write_final_reply(
+async def write_dual_reply(
     user_message: str,
     reply_language: str,
-    structured_data: dict,
+    structured_data: dict | None,
     fallback_text: str = "",
-) -> str:
-    """Single Gemini writing call producing 2-4 plain sentences for both display and speech."""
-    enriched = enrich_with_city_names(structured_data or {})
+    agent_display_text: str = "",
+) -> tuple[str, str]:
+    """Single Gemini call producing (display_text, speech_text) for any query type."""
+    sdata = structured_data or {}
+    enriched = enrich_with_city_names(sdata)
+    has_table = isinstance(enriched, dict) and enriched.get("kind") in _STRUCTURED_KINDS
+    table_md = build_structured_display_text(enriched) if has_table else ""
+
+    if agent_display_text:
+        display_out = agent_display_text.strip()
+        if looks_like_raw_json(display_out):
+            fb = _short_fixed_fallback(reply_language)
+            return fb, fb
+        if not config.GEMINI_API_KEY:
+            return display_out, _sanitize_speech_text(display_out) or _short_fixed_fallback(reply_language)
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            llm = ChatGoogleGenerativeAI(
+                model=config.GEMINI_MODEL,
+                google_api_key=config.GEMINI_API_KEY,
+                thinking_config={"thinking_level": "MINIMAL"},
+                max_retries=0,
+                timeout=15.0,
+            )
+            sys_p = (
+                f"Summarize this travel assistant reply into 2-4 everyday spoken sentences in "
+                f"{'Hinglish' if reply_language == 'hi-en' else SUPPORTED_LANGUAGES.get(reply_language, 'English')}. "
+                "Keep train, flight, departure, delay, booking in English. Convert codes to city names. "
+                "No booking IDs, no markdown, no JSON. State the answer directly."
+            )
+            resp = await llm.ainvoke([
+                SystemMessage(content=sys_p),
+                HumanMessage(content=f"User message: {user_message}\nReply: {display_out}"),
+            ])
+            sp = _sanitize_speech_text(_extract_lc_text(resp))
+            return display_out, sp or _sanitize_speech_text(display_out) or _short_fixed_fallback(reply_language)
+        except Exception as exc:
+            log.warning("Agent speech summary failed, using sanitized fallback: %s", exc)
+            return display_out, _sanitize_speech_text(display_out) or _short_fixed_fallback(reply_language)
+
     if not config.GEMINI_API_KEY:
-        return _sanitize_plain_reply(fallback_text) or _short_fixed_fallback(reply_language)
+        if has_table:
+            sp = build_structured_speech_fallback(enriched, reply_language, fallback_text)
+            return table_md, sp
+        disp = (fallback_text or "").strip() or _short_fixed_fallback(reply_language)
+        sp = _sanitize_speech_text(disp) or _short_fixed_fallback(reply_language)
+        return disp, sp
 
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
@@ -774,19 +1145,46 @@ async def write_final_reply(
         )
         prompt = (
             f"User message: {user_message}\n"
-            f"Structured data: {json.dumps(enriched, ensure_ascii=False, default=str)}"
+            f"Data: {json.dumps(enriched, ensure_ascii=False, default=str)}"
         )
         resp = await llm.ainvoke([
-            SystemMessage(content=_writer_system_prompt(reply_language)),
+            SystemMessage(content=_dual_writer_system_prompt(reply_language, has_table)),
             HumanMessage(content=prompt),
         ])
-        text = _sanitize_plain_reply(_extract_lc_text(resp))
-        if text:
-            return text
+        parsed = _parse_json_object(_extract_lc_text(resp))
+        if parsed:
+            sp = _sanitize_speech_text(str(parsed.get("speech_text") or ""))
+            if has_table:
+                intro = str(parsed.get("intro") or "").strip()
+                disp = build_structured_display_text(enriched, intro=intro)
+                return disp, sp or build_structured_speech_fallback(enriched, reply_language, fallback_text)
+            disp = str(parsed.get("display_text") or "").strip() or (fallback_text or "").strip()
+            return disp or _short_fixed_fallback(reply_language), sp or _sanitize_speech_text(disp) or _short_fixed_fallback(reply_language)
     except Exception as exc:
-        log.warning("Final Gemini writer failed, using fixed fallback: %s", exc)
+        log.warning("Dual Gemini writer failed, using deterministic fallback: %s", exc)
 
-    return _sanitize_plain_reply(fallback_text) or _short_fixed_fallback(reply_language)
+    if has_table:
+        return table_md, build_structured_speech_fallback(enriched, reply_language, fallback_text)
+    disp = (fallback_text or "").strip()
+    if not disp or looks_like_raw_json(disp):
+        disp = _short_fixed_fallback(reply_language)
+    return disp, _sanitize_speech_text(disp) or _short_fixed_fallback(reply_language)
+
+
+async def write_final_reply(
+    user_message: str,
+    reply_language: str,
+    structured_data: dict,
+    fallback_text: str = "",
+) -> str:
+    """Backwards-compatible wrapper returning speech_text."""
+    _disp, speech = await write_dual_reply(
+        user_message=user_message,
+        reply_language=reply_language,
+        structured_data=structured_data,
+        fallback_text=fallback_text,
+    )
+    return speech
 
 
 async def stream_final_reply(

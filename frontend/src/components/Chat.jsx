@@ -96,7 +96,9 @@ async function streamAgent(path, body, handlers) {
     let payload;
     try { payload = JSON.parse(data.join("\n")); } catch { return; }
 
-    if (event === "token") {
+    if (event === "display") {
+      handlers.onDisplay?.(payload);
+    } else if (event === "token") {
       tokenText += payload.content || "";
       handlers.onToken?.(tokenText);
     } else if (event === "progress") {
@@ -104,7 +106,7 @@ async function streamAgent(path, body, handlers) {
     } else if (event === "interrupt") {
       handlers.onInterrupt?.(payload.payload || payload);
     } else if (event === "complete") {
-      handlers.onComplete?.(payload.state || {}, tokenText);
+      handlers.onComplete?.(payload.state || payload, tokenText);
     } else if (event === "error") {
       throw new Error(payload.message || "Travel agent error");
     }
@@ -578,18 +580,26 @@ export default function Chat() {
       };
 
       let finalPayload = null;
+      let hasEarlyDisplay = false;
       await streamAgent("/api/chat/stream", {
         member_id: ui.memberId,
         text: transcript,
         thread_id: threadId,
         history: recentHistory,
       }, {
+        onDisplay: (p) => {
+          if (p.display_text) {
+            hasEarlyDisplay = true;
+            setLastReply(p.display_text);
+          }
+          if (p.details) setLastDetails(p.details);
+        },
         onToken: (accumulated) => {
           if (!firstTextLogged) {
             firstTextLogged = true;
             console.info("[Voice] time_to_first_text_ms:", Math.round(performance.now() - turnStart));
           }
-          setLastReply(accumulated);
+          if (!hasEarlyDisplay) setLastReply(accumulated);
           const slice = accumulated.slice(spokenOffset);
           const { sentences, consumed } = splitCompleteSentences(slice, false);
           sentences.forEach(queueSentence);
@@ -597,18 +607,19 @@ export default function Chat() {
         },
         onComplete: (payload, fullTokenText) => {
           finalPayload = payload;
-          const replyText = payload.reply_text || payload.reply || fullTokenText || "";
+          const displayText = payload.display_text || payload.reply_text || payload.reply || fullTokenText || "";
+          const speechText = payload.speech_text || fullTokenText || displayText;
           const actions = payload.actions || [];
           const replyLang = payload.reply_language || payload.language || detectedLanguage || "";
           if (replyLang) setDetectedLang(replyLang);
-          setLastReply(replyText);
+          setLastReply(displayText);
           setLastDetails(payload.details || null);
           setLastActions(actions);
-          add({ from: "bot", text: replyText, details: payload.details || null, actions, language: replyLang });
+          add({ from: "bot", text: displayText, speechText, details: payload.details || null, actions, language: replyLang });
           setEngine(payload.engine || "rules");
           setSuggest(payload.engine === "adk" ? START_ADK : (payload.suggestions || START));
 
-          const remaining = replyText.slice(spokenOffset);
+          const remaining = speechText.slice(spokenOffset);
           const { sentences } = splitCompleteSentences(remaining, true);
           sentences.forEach(queueSentence);
         },
@@ -753,11 +764,12 @@ export default function Chat() {
       if (opts.direct) {
         setProgress("Waypoint is thinking...");
         const r = await post("/api/chat", { member_id: ui.memberId, text: msg, history: recentHistory });
-        const replyText = r.reply_text || r.reply;
+        const displayText = r.display_text || r.reply_text || r.reply;
+        const speechText = r.speech_text || displayText;
         const replyLang = r.reply_language || r.language || "";
         if (replyLang) setDetectedLang(replyLang);
-        resultOut = { reply: replyText, reply_text: replyText, details: r.details || null, actions: r.actions || [], language: replyLang };
-        add({ from: "bot", text: replyText, details: r.details || null, actions: r.actions || [], language: replyLang });
+        resultOut = { reply: displayText, display_text: displayText, speech_text: speechText, reply_text: displayText, details: r.details || null, actions: r.actions || [], language: replyLang };
+        add({ from: "bot", text: displayText, speechText, details: r.details || null, actions: r.actions || [], language: replyLang });
         setEngine(r.engine || "rules");
         setSuggest(r.engine === "adk" ? START_ADK : (r.suggestions || START));
         return resultOut;
@@ -772,18 +784,22 @@ export default function Chat() {
         thread_id: threadId,
         history: recentHistory,
       }, {
+        onDisplay: (p) => {
+          if (p.display_text) setProgress("Preparing summary...");
+        },
         onToken: (t) => {
           streamed = t;
           setProgress("Waypoint is typing...");
         },
         onProgress: (p) => setProgress(p),
         onComplete: (payload, fullTokenText) => {
-          const finalReply = payload.reply_text || payload.reply || fullTokenText || streamed;
+          const finalReply = payload.display_text || payload.reply_text || payload.reply || fullTokenText || streamed;
+          const speechText = payload.speech_text || fullTokenText || finalReply;
           const actions = payload.actions || [];
           const replyLang = payload.reply_language || payload.language || "";
           if (replyLang) setDetectedLang(replyLang);
-          resultOut = { reply: finalReply, reply_text: finalReply, details: payload.details || null, actions, language: replyLang };
-          add({ from: "bot", text: finalReply, details: payload.details || null, actions, language: replyLang });
+          resultOut = { reply: finalReply, display_text: finalReply, speech_text: speechText, reply_text: finalReply, details: payload.details || null, actions, language: replyLang };
+          add({ from: "bot", text: finalReply, speechText, details: payload.details || null, actions, language: replyLang });
           setEngine(payload.engine || "rules");
           setSuggest(payload.engine === "adk" ? START_ADK : (payload.suggestions || START));
         }
@@ -794,11 +810,12 @@ export default function Chat() {
         const own = typed[memberId] || [];
         const recentHistory = own.slice(-6).map((m) => ({ from: m.from, text: m.text, language: m.language }));
         const r = await post("/api/chat", { member_id: ui.memberId, text: msg, history: recentHistory });
-        const replyText = r.reply_text || r.reply;
+        const displayText = r.display_text || r.reply_text || r.reply;
+        const speechText = r.speech_text || displayText;
         const replyLang = r.reply_language || r.language || "";
         if (replyLang) setDetectedLang(replyLang);
-        resultOut = { reply: replyText, reply_text: replyText, details: r.details || null, actions: r.actions || [], language: replyLang };
-        add({ from: "bot", text: replyText, details: r.details || null, actions: r.actions || [], language: replyLang });
+        resultOut = { reply: displayText, display_text: displayText, speech_text: speechText, reply_text: displayText, details: r.details || null, actions: r.actions || [], language: replyLang };
+        add({ from: "bot", text: displayText, speechText, details: r.details || null, actions: r.actions || [], language: replyLang });
         setEngine(r.engine || "rules");
       } catch (err2) {
         const errMsg = "Sorry, I couldn't reach the server. " + e.message;
@@ -934,7 +951,7 @@ export default function Chat() {
             {lastReply && (
               <div className="voice-card">
                 <small>Waypoint</small>
-                <p>{lastReply}</p>
+                <FormattedText text={lastReply} />
                 {lastDetails && <DetailsCard details={lastDetails} />}
                 {lastActions.map((a, k) => <ActionCard key={k} a={a} />)}
               </div>
@@ -963,11 +980,11 @@ export default function Chat() {
                 <div className="bhead">
                   <b>{m.from === "bot" ? "Waypoint" : "You"}</b>
                   {m.t > 0 && <small>{ago(new Date(m.t).toISOString())}</small>}
-                  {m.from === "bot" && m.text && (
+                  {m.from === "bot" && (m.speechText || m.text) && (
                     <button
                       type="button"
                       className={"speak-btn" + (speakingIdx === i ? " playing" : "")}
-                      onClick={() => (speakingIdx === i ? stopPlayback() : playSpeech(m.text, i, m.language))}
+                      onClick={() => (speakingIdx === i ? stopPlayback() : playSpeech(m.speechText || m.text, i, m.language))}
                       aria-label={speakingIdx === i ? "Stop reading aloud" : "Read reply aloud"}
                       title={speakingIdx === i ? "Stop" : "Listen"}
                     >
@@ -976,7 +993,7 @@ export default function Chat() {
                     </button>
                   )}
                 </div>
-                {(m.text || "").split("\n").map((l, j) => <p key={j}>{l}</p>)}
+                <FormattedText text={m.text || ""} />
                 {m.details && <DetailsCard details={m.details} />}
                 {(m.actions || []).map((a, k) => <ActionCard key={k} a={a} />)}
               </div>
@@ -1118,6 +1135,96 @@ function DecisionBubble({ d }) {
       </div>
     </div>
   );
+}
+
+function renderInlineMd(line) {
+  const parts = String(line || "").split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((p, idx) =>
+    p.startsWith("**") && p.endsWith("**")
+      ? <strong key={idx}>{p.slice(2, -2)}</strong>
+      : p
+  );
+}
+
+function FormattedText({ text }) {
+  if (!text) return null;
+  const lines = String(text).split(/\r?\n/);
+  const nodes = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Markdown table block
+    if (trimmed.startsWith("|") && i + 1 < lines.length && /^\|[\s\-:|]+\|?$/.test(lines[i + 1].trim())) {
+      const parseRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const headers = parseRow(trimmed);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        bodyRows.push(parseRow(lines[i]));
+        i++;
+      }
+      nodes.push(
+        <div key={nodes.length} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>{headers.map((h, hi) => <th key={hi}>{h}</th>)}</tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, ri) => (
+                <tr key={ri}>
+                  {headers.map((_, ci) => <td key={ci}>{renderInlineMd(row[ci] ?? "Not available")}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // Headings
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      nodes.push(<h4 key={nodes.length} className="md-heading">{renderInlineMd(hMatch[2])}</h4>);
+      i++;
+      continue;
+    }
+
+    // Bullet list
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        items.push(lines[i].trim().replace(/^[-*•]\s+/, ""));
+        i++;
+      }
+      nodes.push(
+        <ul key={nodes.length} className="md-list">
+          {items.map((it, ii) => <li key={ii}>{renderInlineMd(it)}</li>)}
+        </ul>
+      );
+      continue;
+    }
+
+    // Note / italic line
+    if (trimmed.startsWith("*") && trimmed.endsWith("*") && !trimmed.startsWith("**")) {
+      nodes.push(<p key={nodes.length} className="md-note"><em>{trimmed.slice(1, -1)}</em></p>);
+      i++;
+      continue;
+    }
+
+    nodes.push(<p key={nodes.length}>{renderInlineMd(trimmed)}</p>);
+    i++;
+  }
+
+  return <div className="md-body">{nodes}</div>;
 }
 
 function DetailsCard({ details }) {
