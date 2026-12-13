@@ -4,16 +4,17 @@ from datetime import datetime
 import json
 import logging
 import re
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app import agent, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, router, trips as trips_mod
+from app import agent, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, router, trips as trips_mod, voice
 from app.bus import make_bus
 from app.db import engine, init_db, session_scope
 from app.models import Booking, Decision, Member, Payment, Trip
@@ -578,6 +579,7 @@ class ChatIn(BaseModel):
     member_id: str
     text: str
     history: list[dict] = []
+    language: str | None = None
 
 
 class ChatRouteIn(BaseModel):
@@ -706,92 +708,122 @@ async def booking_switch(booking_id: str, body: SwitchIn):
 
 
 async def _process_chat_turn(body: ChatIn) -> dict:
+    t0 = time.perf_counter()
+    out = await _process_chat_turn_raw(body)
+    detected_lang = out.get("router_language") or "en-IN"
+
+    if out.get("agent_wrote_final"):
+        reply_text = voice._sanitize_plain_reply(out.get("reply", ""))
+        if not reply_text:
+            reply_text = voice._short_fixed_fallback(detected_lang)
+    elif out.get("already_localized") and not out.get("structured_data"):
+        reply_text = voice._sanitize_plain_reply(out.get("reply", ""))
+        if not reply_text:
+            reply_text = voice._short_fixed_fallback(detected_lang)
+    else:
+        structured = out.get("structured_data") or {"text": out.get("reply", "")}
+        reply_text = await voice.write_final_reply(
+            body.text,
+            detected_lang,
+            structured,
+            fallback_text=out.get("reply", ""),
+        )
+
+    if voice.looks_like_raw_json(reply_text):
+        reply_text = voice._short_fixed_fallback(detected_lang)
+
+    ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+    out["reply"] = reply_text
+    out["reply_text"] = reply_text
+    out["language"] = detected_lang
+    out["reply_language"] = detected_lang
+    log.info(
+        "Chat turn | transcript=%r | router=%s | reply_language=%s | time_to_first_text_ms=%.1f",
+        body.text,
+        out.get("router_output"),
+        detected_lang,
+        ttft_ms,
+    )
+    return out
+
+
+async def _process_chat_turn_raw(body: ChatIn) -> dict:
     with session_scope() as s:
         m = s.get(Member, body.member_id)
         if m is None:
             raise HTTPException(404, "Unknown member")
         member_p = member_dict(m)
 
-    # 1. Fastpath check (<1ms): greetings, suggestion chips, budget, out-of-scope, explicit train status
-    fast = router.is_fastpath(body.text)
-    if fast is not None:
-        with session_scope() as s:
-            res = chat.reply(s, body.member_id, body.text, history=body.history)
-            return dict(
-                reply=res["reply"],
-                actions=[],
-                suggestions=res.get("suggestions", chat.SUGGESTIONS),
-                engine=res.get("engine", "rules"),
-            )
-
-    # 2. Direct travel entities extraction (<5ms): if origin, dest, mode or train number are unambiguous and valid
-    entities = live_providers.extract_travel_entities(body.text)
-    can_fastpath_travel = False
-    if entities.get("train_number"):
-        can_fastpath_travel = True
-    elif entities.get("origin") and entities.get("destination"):
-        if entities.get("mode") == "flight":
-            orig_ok = bool(live_providers.resolve_airport_code(entities["origin"]))
-            dest_ok = bool(live_providers.resolve_airport_code(entities["destination"]))
-        else:
-            orig_ok = bool(live_providers.resolve_station_codes(entities["origin"]))
-            dest_ok = bool(live_providers.resolve_station_codes(entities["destination"]))
-        if orig_ok and dest_ok:
-            can_fastpath_travel = True
-
-    if can_fastpath_travel:
-        with session_scope() as s:
-            res = chat.reply(s, body.member_id, body.text, history=body.history)
-            if res.get("engine") == "live":
-                return dict(
-                    reply=res["reply"],
-                    actions=[],
-                    suggestions=res.get("suggestions", chat.SUGGESTIONS),
-                    engine="live",
-                )
-
-    # 3. Router classification for free-form / Hinglish / typos
+    # 1. Send raw transcript directly to router.py (no pre-router normalization or regex/keyword fastpath)
     route_dec = await router.route_chat_message(
         member_id=body.member_id,
         text=body.text,
         member_profile=member_p,
         history=body.history,
     )
+    router_out = route_dec.model_dump()
+    reply_lang = voice.detect_user_language(
+        body.text,
+        language_hint=body.language,
+        history=body.history,
+        router_language=route_dec.reply_language,
+    )
 
-    # 4. If router classified as live_search: execute directly (Option 2) without 2 extra LLM hops
-    if route_dec.route == "live_search":
+    # 2. If router classified as live_search or a limit account_question: compute in code + 1 Gemini writer call
+    is_limit_query = route_dec.route == "account_question" and any(
+        w in body.text.lower() for w in ("limit", "लिमिट", "ceiling", "cap", "सीमा", "rebook")
+    )
+    if route_dec.route == "live_search" or is_limit_query:
         with session_scope() as s:
-            aug_text = body.text
-            if route_dec.origin and route_dec.destination:
-                aug_text = f"from {route_dec.origin} to {route_dec.destination} {route_dec.mode or 'transport'} {route_dec.date or ''}"
-            res = chat.reply(s, body.member_id, aug_text, history=body.history)
+            ext_payload = {**router_out, "reply_language": reply_lang}
+            res = chat.reply(s, body.member_id, body.text, history=body.history, extracted=ext_payload)
             return dict(
                 reply=res["reply"],
+                details=res.get("details"),
+                structured_data=res.get("structured_data"),
                 actions=[],
                 suggestions=res.get("suggestions", chat.SUGGESTIONS),
-                engine="live",
+                engine="live" if route_dec.route == "live_search" else "rules",
+                router_output=router_out,
+                router_language=reply_lang,
+                already_localized=bool(res.get("already_localized")),
             )
 
-    # 5. Full agent for account reasoning, alternatives, or proposals
+    # 3. Full agent for account reasoning, alternatives, trip planning, or proposals
     if chat_agent.available():
         try:
-            out = await chat_agent.ask(body.member_id, body.text, history=body.history)
+            out = await chat_agent.ask(
+                body.member_id,
+                body.text,
+                history=body.history,
+                extracted=router_out,
+                reply_language=reply_lang,
+            )
             return dict(
                 reply=out["reply"],
+                details=out.get("details"),
                 actions=out.get("actions", []),
                 suggestions=chat.SUGGESTIONS,
                 engine="adk",
+                agent_wrote_final=True,
+                router_output=router_out,
+                router_language=reply_lang,
             )
         except Exception as e:
             log.warning("Agent chat failed, using rules fallback: %s", e)
 
     with session_scope() as s:
-        res = chat.reply(s, body.member_id, body.text, history=body.history)
+        ext_payload = {**router_out, "reply_language": reply_lang}
+        res = chat.reply(s, body.member_id, body.text, history=body.history, extracted=ext_payload)
         return dict(
             reply=res["reply"],
+            details=res.get("details"),
+            structured_data=res.get("structured_data"),
             actions=[],
             suggestions=res.get("suggestions", chat.SUGGESTIONS),
             engine=res.get("engine", "rules"),
+            router_output=router_out,
+            router_language=reply_lang,
         )
 
 
@@ -803,31 +835,55 @@ async def chat_reply(body: ChatIn):
 
 @app.post("/api/chat/stream")
 async def chat_stream(body: ChatIn):
-    """Server-Sent Events streaming chat response for real-time typing UI."""
+    """Server-Sent Events streaming chat response with live Gemini token streaming."""
     async def event_generator():
+        t0 = time.perf_counter()
+        ttft_logged = False
         yield 'event: progress\ndata: {"name": "Waypoint is thinking..."}\n\n'
         try:
-            out = await _process_chat_turn(body)
-            reply = out.get("reply", "")
-            actions = out.get("actions", [])
-            engine = out.get("engine", "rules")
-            suggestions = out.get("suggestions", chat.SUGGESTIONS)
+            raw = await _process_chat_turn_raw(body)
+            detected_lang = raw.get("router_language") or "en-IN"
+            actions = raw.get("actions", [])
+            details = raw.get("details")
+            engine = raw.get("engine", "rules")
+            suggestions = raw.get("suggestions", chat.SUGGESTIONS)
 
-            # Smooth token streaming for typing effect
-            words = reply.split(" ")
-            chunk_size = max(1, min(4, len(words) // 25 or 1))
-            for i in range(0, len(words), chunk_size):
-                chunk = " ".join(words[i:i + chunk_size])
-                if i + chunk_size < len(words):
-                    chunk += " "
-                yield f'event: token\ndata: {{"content": {json.dumps(chunk)}}}\n\n'
-                await asyncio.sleep(0.012)
+            full_parts = []
+            if raw.get("agent_wrote_final") or (raw.get("already_localized") and not raw.get("structured_data")):
+                text_out = voice._sanitize_plain_reply(raw.get("reply", ""))
+                full_parts.append(text_out)
+                ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+                ttft_logged = True
+                log.info("Stream TTFT | time_to_first_text_ms=%.1f | reply_language=%s", ttft_ms, detected_lang)
+                yield f'event: token\ndata: {{"content": {json.dumps(text_out)}}}\n\n'
+            else:
+                structured = raw.get("structured_data") or {"text": raw.get("reply", "")}
+                async for piece in voice.stream_final_reply(
+                    body.text,
+                    detected_lang,
+                    structured,
+                    fallback_text=raw.get("speech_text") or raw.get("reply", ""),
+                ):
+                    if not ttft_logged:
+                        ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+                        ttft_logged = True
+                        log.info("Stream TTFT | time_to_first_text_ms=%.1f | reply_language=%s", ttft_ms, detected_lang)
+                    full_parts.append(piece)
+                    yield f'event: token\ndata: {{"content": {json.dumps(piece)}}}\n\n'
+
+            reply_text = voice._sanitize_plain_reply("".join(full_parts))
+            if not reply_text or voice.looks_like_raw_json(reply_text):
+                reply_text = voice._short_fixed_fallback(detected_lang)
 
             complete_payload = {
-                "reply": reply,
+                "reply": reply_text,
+                "reply_text": reply_text,
+                "details": details,
                 "actions": actions,
                 "engine": engine,
                 "suggestions": suggestions,
+                "language": detected_lang,
+                "reply_language": detected_lang,
             }
             yield f'event: complete\ndata: {json.dumps(complete_payload)}\n\n'
         except Exception as e:
@@ -835,6 +891,78 @@ async def chat_stream(body: ChatIn):
             yield f'event: error\ndata: {{"message": {json.dumps(str(e))}}}\n\n'
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+class SpeakIn(BaseModel):
+    member_id: str = Field(min_length=1, max_length=20)
+    text: str = Field(min_length=1, max_length=8000)
+    language: str | None = Field(default=None, max_length=32)
+    voice: str | None = Field(default=None, max_length=40)
+
+
+def _require_member(member_id: str) -> None:
+    with session_scope() as s:
+        if s.get(Member, member_id) is None:
+            raise HTTPException(404, "Unknown member")
+
+
+@app.post("/api/transcribe")
+async def transcribe_voice(
+    audio_file: UploadFile = File(...),
+    member_id: str = Form(...),
+    language_code: str = Form(voice.DEFAULT_STT_LANGUAGE),
+):
+    """Transcribe a WAV audio clip (max 30s) via Gnani Prisma v3.0."""
+    _require_member(member_id)
+    audio_bytes = await audio_file.read()
+    try:
+        return await voice.transcribe_audio(
+            audio_bytes,
+            filename=audio_file.filename or "recording.wav",
+            language_code=language_code,
+        )
+    except voice.VoiceError as e:
+        raise HTTPException(e.status_code, str(e))
+
+
+@app.post("/api/speak")
+async def speak_voice(body: SpeakIn):
+    """Synthesize speech from a bot reply via Gnani Timbre v3.0."""
+    _require_member(body.member_id)
+    try:
+        audio_bytes, media_type = await voice.synthesize_speech(
+            body.text,
+            language=body.language,
+            voice=body.voice,
+        )
+        return Response(content=audio_bytes, media_type=media_type, headers={"Cache-Control": "no-store"})
+    except voice.VoiceError as e:
+        raise HTTPException(e.status_code, str(e))
+
+
+@app.post("/api/speak/stream")
+async def speak_voice_stream(body: SpeakIn):
+    """Stream TTS audio chunks via SSE from Gnani Timbre v3.0."""
+    _require_member(body.member_id)
+    # Validate text, language, and key upfront so HTTP 400/422/503 are returned before streaming
+    if not (body.text or "").strip():
+        raise HTTPException(400, "Nothing to speak.")
+    try:
+        voice.normalize_tts_language(body.language)
+    except voice.VoiceError as e:
+        raise HTTPException(e.status_code, str(e))
+    if not voice.config.GNANI_API_KEY:
+        raise HTTPException(503, "Voice playback is not configured (missing GNANI_API_KEY).")
+
+    return StreamingResponse(
+        voice.stream_speech(body.text, language=body.language, voice=body.voice),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store, no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ------------------------------------------------------------------ payments (PayPal sandbox)

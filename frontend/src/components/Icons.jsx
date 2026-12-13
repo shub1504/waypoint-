@@ -26,6 +26,9 @@ const P = {
   search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></>,
   chart: <path d="M5 20V11M12 20V4M19 20v-6" />,
   arrow: <path d="M7 17 17 7M8 7h9v9" />,
+  mic: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8" /></>,
+  volume: <><path d="M11 5 6 9H3v6h3l5 4z" /><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" /></>,
+  stop: <rect x="6" y="6" width="12" height="12" rx="2" />,
 };
 
 export function Icon({ name, size = 22, fill = false }) {

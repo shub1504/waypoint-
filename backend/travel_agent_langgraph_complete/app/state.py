@@ -5,6 +5,8 @@ from langgraph.graph.message import add_messages
 class TravelState(TypedDict, total=False):
     messages: Annotated[list[Any], add_messages]
     user_message: str
+    reply_language: str
+    extracted_entities: Dict[str, Any]
     intent: Dict[str, Any]
     preferences: Dict[str, Any]
     missing_fields: List[str]

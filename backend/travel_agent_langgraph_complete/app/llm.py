@@ -3,7 +3,12 @@ from langsmith import traceable
 from .config import MODEL_NAME
 
 def get_llm():
-    return ChatGoogleGenerativeAI(model=MODEL_NAME, temperature=0)
+    return ChatGoogleGenerativeAI(
+        model=MODEL_NAME,
+        thinking_config={"thinking_level": "MINIMAL"},
+        max_retries=0,
+        timeout=15.0,
+    )
 
 def traced_node(name: str):
     return traceable(

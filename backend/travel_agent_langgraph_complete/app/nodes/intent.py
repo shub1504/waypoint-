@@ -11,4 +11,9 @@ async def intent_node(state):
         latest_message = messages[-1]
         latest = getattr(latest_message, "content", latest) or latest
     result = await llm.ainvoke([("system", INTENT_SYSTEM), ("human", latest)])
-    return {"intent": result.model_dump()}
+    data = result.model_dump()
+    ext = state.get("extracted_entities") or {}
+    for k in ("origin", "destination", "date", "mode"):
+        if not data.get(k) and ext.get(k):
+            data[k] = ext[k]
+    return {"intent": data}

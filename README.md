@@ -28,18 +28,37 @@ a model error can never overspend a member's money.
 
 ## Run it offline first (no Azure needed)
 
-```bash
-cd backend
-pip install -r requirements.txt
-uvicorn app.main:app --reload          # http://localhost:8000/api/health
+### 1. Python Virtual Environment & Backend
 
-cd ../frontend                          # second terminal
+Use `.venv` (or `venv`) — both are already ignored in `.gitignore`. Creating it inside `backend/.venv` (or at the repo root `.venv`) works well:
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env                 # optional: add GEMINI_API_KEY, GNANI_API_KEY, etc.
+uvicorn app.main:app --reload          # http://localhost:8000/api/health
+```
+
+### 2. Frontend (second terminal)
+
+```powershell
+cd frontend
 npm install
 npm run dev                             # http://localhost:5173
 ```
 
 Click the scenario buttons. You should see `bus: local  db: sqlite` in the header.
 Run the tests any time: `cd backend && python -m pytest -q`
+
+## Voice Features (Gnani AI)
+
+The chatbot supports speech-to-text (**Prisma v3.0**) and text-to-speech (**Timbre v3.0**) across 10 languages (`hi-IN`, `en-IN`, `bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `pa-IN`, `ta-IN`, `te-IN`) plus `hi-IN,en-IN`, `indic-auto`, and `hi-en`:
+
+- **Voice inside normal chat:** Mic button next to the input box transcribes speech into editable text; speaker button on each bot reply reads it aloud on demand.
+- **Full Voice mode:** Toggle **Voice mode** in the chat header for tap-to-speak with ~2s silence auto-stop, `Listening` / `Thinking` / `Speaking` states, and automatic spoken summaries.
+- **Configuration:** Set `GNANI_API_KEY` in `backend/.env` (never expose it to the frontend).
 
 ## Then switch on Azure
 
@@ -62,5 +81,4 @@ Press **Reset demo data** between runs.
 Flight, train and hotel inventory is a mock dataset (`backend/app/inventory.py`), since free real
 flight APIs were not usable. `search_transport` and `search_hotels` are the only two functions to
 replace when you get a real supplier API.
-=======
 
