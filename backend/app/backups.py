@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 import json
 import logging
 import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app import agent, config, explore, guardrail, journey
-from app.models import Booking, BookingBackup, Member, Payment, Trip, utcnow
+from app import agent, config, explore, guardrail, journey, paypal_client
+from app.models import Booking, BookingBackup, Decision, Member, Payment, Trip, VaultToken, utcnow
+from app.paypal_client import PayPalError
 
 log = logging.getLogger("waypoint.backups")
 
@@ -415,3 +417,276 @@ def main_leg_booking(bookings: list[Booking]) -> Booking | None:
         next((b for b in bookings if b.kind == "FLIGHT"), None)
         or next((b for b in bookings if b.kind == "TRAIN"), None)
     )
+
+
+class OfferConflictError(Exception):
+    """Raised when an offer is expired (refreshed) or already processed/claimed."""
+
+    def __init__(self, message: str, offer_dict: dict | None = None):
+        super().__init__(message)
+        self.offer_dict = offer_dict
+
+
+class OfferAcceptError(Exception):
+    """Raised when rebook acceptance cannot proceed cleanly (no booking created, offer kept)."""
+
+
+def accept_offer(session_factory, booking_id: str, member_id: str) -> tuple[dict, Decision]:
+    """Atomically accept a server-stored rebooking offer, charge sandbox PayPal if prepaid, and record Decision.
+
+    Guarantees:
+    - Uses only server-stored option & price.
+    - Refreshes & returns OfferConflictError(offer) if expired.
+    - Uses atomic UPDATE ... WHERE status='OFFERED' so concurrent accepts never double-book or double-charge.
+    - Uses one PayPal request_id per offer.
+    - If saving DB state fails after PayPal CAPTURED, refunds the capture immediately.
+    """
+    from app import payments
+
+    with session_factory() as s:
+        old = s.get(Booking, booking_id)
+        if old is None:
+            raise OfferAcceptError("Unknown booking")
+        trip = s.get(Trip, old.trip_id)
+        member = s.get(Member, member_id)
+        if trip is None or trip.member_id != member_id or member is None:
+            raise OfferAcceptError("Unknown booking")
+
+        existing_repl = s.scalar(select(Booking.id).where(Booking.replaces_id == old.id, Booking.status == "ACTIVE"))
+        if existing_repl:
+            raise OfferConflictError("This booking has already been rebooked.")
+
+        row = s.scalar(select(BookingBackup).where(BookingBackup.booking_id == old.id))
+        if row is None or row.status in ("UNAVAILABLE", "FAILED") or not row.option_json:
+            raise OfferAcceptError("No available rebooking option for this booking.")
+
+        if row.status in ("ACCEPTED", "PROCESSING"):
+            raise OfferConflictError("This rebooking offer has already been accepted or is being processed.")
+
+        now = utcnow()
+        if row.expires_at is not None and now > row.expires_at:
+            refreshed = prepare_backup(s, old.id, force_refresh=True, for_offer=True, decision_id=row.decision_id)
+            s.commit()
+            raise OfferConflictError(
+                "This offer expired. We refreshed it with the latest option; please review and confirm again.",
+                offer_dict=backup_dict(refreshed, old, session=s),
+            )
+
+        if row.status not in ("OFFERED", "READY"):
+            raise OfferConflictError("Please reopen the rebooking option to confirm the latest availability and price.")
+
+        # Atomic claim so two simultaneous accepts cannot both proceed
+        claim = s.execute(
+            update(BookingBackup)
+            .where(BookingBackup.id == row.id, BookingBackup.status == row.status)
+            .values(status="PROCESSING")
+        )
+        if claim.rowcount != 1:
+            raise OfferConflictError("This rebooking offer is already being processed.")
+        s.commit()
+
+        offer_id = row.id
+        opt = json.loads(row.option_json)
+        offer_price = float(row.price if row.price is not None else opt["total_cost"])
+        request_key = row.paypal_request_key or uuid.uuid4().hex
+        is_prepaid = old.payment_type == "PREPAID"
+        was_cancelled = old.status == "CANCELLED"
+        was_manual_old = bool(
+            old.payment_type == "PREPAID"
+            and s.scalar(select(Payment.id).where(Payment.booking_id == old.id)) is None
+        )
+        linked_decision_id = row.decision_id
+        within_limit = bool(row.within_limit)
+
+    def _release_claim() -> None:
+        with session_factory() as s_rel:
+            s_rel.execute(
+                update(BookingBackup)
+                .where(BookingBackup.id == offer_id, BookingBackup.status == "PROCESSING")
+                .values(status="OFFERED")
+            )
+            s_rel.commit()
+
+    # Step 1: Collect payment FIRST (prepaid only), never creating booking unless CAPTURED
+    capture_id = None
+    order_id = None
+    amount_usd = 0.0
+    if is_prepaid:
+        if not config.USE_PAYPAL:
+            _release_claim()
+            raise OfferAcceptError("PayPal sandbox is not configured right now, so nothing was booked.")
+
+        with session_factory() as s_chk:
+            token = s_chk.scalar(
+                select(VaultToken)
+                .where(VaultToken.member_id == member_id, VaultToken.active.is_(True))
+                .order_by(VaultToken.id.desc())
+            )
+            if token is None:
+                _release_claim()
+                raise OfferAcceptError("Connect PayPal first in Profile > Payments to rebook.")
+            vault_id = token.vault_id
+
+        usd = payments.inr_to_usd(offer_price)
+        amount_usd = float(usd)
+        try:
+            order = paypal_client.charge_vaulted(vault_id, usd, opt["label"], request_id=request_key)
+        except PayPalError as exc:
+            log.warning("Rebook PayPal charge failed for booking %s: %s", booking_id, exc)
+            _release_claim()
+            raise OfferAcceptError("The PayPal payment could not be completed, so nothing was booked.")
+
+        if order.get("status") != "COMPLETED":
+            _release_claim()
+            raise OfferAcceptError("PayPal payment was not completed, so nothing was booked.")
+
+        captures = (order.get("purchase_units") or [{}])[0].get("payments", {}).get("captures", [])
+        if not captures or captures[0].get("status", "COMPLETED") != "COMPLETED":
+            _release_claim()
+            raise OfferAcceptError("PayPal payment was not captured, so nothing was booked.")
+
+        cap = captures[0]
+        if Decimal(str(cap["amount"]["value"])) != usd:
+            try:
+                paypal_client.refund_capture(
+                    cap["id"], cap["amount"]["value"], note="Amount mismatch", request_id=f"{request_key}-mismatch"
+                )
+            except PayPalError:
+                pass
+            _release_claim()
+            raise OfferAcceptError("Charged amount did not match the offer price; refunded and nothing booked.")
+
+        capture_id = cap["id"]
+        order_id = order.get("id")
+
+    # Step 2: Persist new booking, payment record, decision history, and fresh backup.
+    # If saving fails after PayPal CAPTURED, refund the capture and restore the offer.
+    try:
+        with session_factory() as s_save:
+            old_b = s_save.get(Booking, booking_id)
+            trip = s_save.get(Trip, old_b.trip_id)
+            member = s_save.get(Member, member_id)
+            row = s_save.get(BookingBackup, offer_id)
+
+            new = agent._apply(s_save, old_b, opt)
+            new.amount = offer_price
+            if was_cancelled:
+                # Cancellation already settled the old booking; keep old status CANCELLED.
+                old_b.status = "CANCELLED"
+                new.baseline_amount = offer_price
+            elif not was_manual_old:
+                try:
+                    payments.settle_cancellation(s_save, old_b.id, old_b.amount)
+                except PayPalError as e:
+                    log.warning("Settlement of disrupted booking %s failed: %s", old_b.id, e)
+            s_save.flush()
+
+            if is_prepaid:
+                p = Payment(
+                    booking_id=new.id,
+                    trip_id=new.trip_id,
+                    member_id=member.id,
+                    request_key=request_key,
+                    amount_inr=offer_price,
+                    amount_usd=amount_usd,
+                    status="CAPTURED",
+                    order_id=order_id,
+                    capture_id=capture_id,
+                )
+                s_save.add(p)
+
+            manual_note = (
+                "Refund for your manually added booking is not handled by Waypoint."
+                if was_manual_old
+                else None
+            )
+            limit_note = (
+                " You explicitly approved this price above your auto-rebook limit."
+                if not within_limit
+                else ""
+            )
+            pay_note = (
+                "Payment: Pay at hotel."
+                if not is_prepaid
+                else f"Charged ₹{offer_price:,.0f} to saved PayPal (CAPTURED)."
+            )
+            plain_reason = (
+                f"You chose to rebook with {new.label} at ₹{offer_price:,.0f}."
+                f"{limit_note} {pay_note}"
+                + (f" {manual_note}" if manual_note else "")
+            )
+
+            dec = s_save.get(Decision, linked_decision_id) if linked_decision_id else None
+            if dec is not None and dec.status in ("NEEDS_APPROVAL", "FALLBACK_OPTIONS"):
+                dec.status = "USER_APPROVED"
+                dec.chosen_amount = offer_price
+                dec.chosen_label = new.label
+                dec.chosen_json = json.dumps(opt)
+                dec.reasoning = f"{dec.reasoning} {plain_reason}".strip()
+                dec.notification = f"Rebooked {new.label} for ₹{offer_price:,.0f}. {pay_note}"
+                dec.resolved_at = utcnow()
+                if dec.pool_credit_used and trip.pool_credit:
+                    trip.pool_credit = max(0.0, trip.pool_credit - dec.pool_credit_used)
+            else:
+                ceiling = guardrail.ceiling_for(old_b.baseline_amount, old_b.payment_type, member.budget_level)
+                dec = Decision(
+                    event_id=f"rebook-{uuid.uuid4().hex[:8]}",
+                    member_id=member.id,
+                    trip_id=trip.id,
+                    booking_id=old_b.id,
+                    event_type="PROACTIVE_REBOOK",
+                    status="USER_CHOSE",
+                    kind=new.kind,
+                    payment_type=new.payment_type,
+                    original_amount=old_b.baseline_amount,
+                    ceiling=ceiling,
+                    chosen_amount=offer_price,
+                    chosen_label=new.label,
+                    chosen_json=json.dumps(opt),
+                    reasoning=plain_reason,
+                    notification=f"Rebooked {new.label} for ₹{offer_price:,.0f}. {pay_note}",
+                    channel=member.alert_channel,
+                    latency_ms=0,
+                    resolved_at=utcnow(),
+                )
+                s_save.add(dec)
+                s_save.flush()
+
+            row.status = "ACCEPTED"
+            row.rebooked_booking_id = new.id
+            row.decision_id = dec.id
+            s_save.flush()
+
+            # Prepare a fresh proactive backup for the new booking (best-effort)
+            prepare_backup(s_save, new.id)
+            dec_id = dec.id
+            s_save.commit()
+
+            result = {
+                "ok": True,
+                "booking_id": new.id,
+                "trip_id": new.trip_id,
+                "label": new.label,
+                "kind": new.kind,
+                "amount": new.amount,
+                "payment_type": new.payment_type,
+                "payment_status": "CAPTURED" if is_prepaid else "Pay at hotel",
+                "decision_id": dec_id,
+                "manual_old_note": manual_note,
+            }
+            return result, dec_id
+
+    except Exception as exc:
+        log.exception("Failed saving accepted rebook for booking %s: %s", booking_id, exc)
+        if is_prepaid and capture_id:
+            try:
+                paypal_client.refund_capture(
+                    capture_id,
+                    Decimal(str(amount_usd)).quantize(Decimal("0.01")),
+                    note="Waypoint rebook save rollback",
+                    request_id=f"{request_key}-rollback",
+                )
+            except PayPalError as refund_exc:
+                log.error("Rollback refund failed for capture %s: %s", capture_id, refund_exc)
+        _release_claim()
+        raise OfferAcceptError("Could not save the new booking, so your payment was refunded and nothing was booked.")

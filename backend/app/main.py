@@ -16,7 +16,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app import agent, auth, backups, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, ratelimit, router, security, trips as trips_mod, voice
+from app import agent, auth, backups, cancel, chat, chat_agent, config, db as db_mod, explore, guardrail, journey, live_providers, payments, ratelimit, router, security, trips as trips_mod, voice
 from app.bus import make_bus
 from app.db import engine, init_db, session_scope
 from app.models import Booking, BookingBackup, Decision, Member, Payment, Trip, VaultSetup
@@ -766,6 +766,28 @@ def get_rebook_offer(booking_id: str, current_mid: str = Depends(auth.current_me
             and s.scalar(select(Payment.id).where(Payment.booking_id == b.id)) is None
         )
         return out
+
+
+@app.post("/api/bookings/{booking_id}/rebook-offer/accept", dependencies=[Depends(ratelimit.rate_limit("rebook_offer_act", 20, 60))])
+async def accept_rebook_offer(booking_id: str, current_mid: str = Depends(auth.current_member_id)):
+    with session_scope() as s:
+        auth.require_owned(s, Booking, booking_id, current_mid)
+    try:
+        result, dec_id = backups.accept_offer(db_mod.SessionLocal, booking_id, current_mid)
+    except backups.OfferConflictError as e:
+        if e.offer_dict is not None:
+            return JSONResponse(status_code=409, content={"detail": str(e), "offer": e.offer_dict})
+        raise HTTPException(409, str(e))
+    except backups.OfferAcceptError as e:
+        raise HTTPException(400, str(e))
+
+    with session_scope() as s:
+        dec = s.get(Decision, dec_id)
+        dec_out = decision_dict(dec, s) if dec else None
+    if dec_out is not None:
+        await hub.send_to_member(current_mid, {"type": "decision", "data": dec_out})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
+    return result
 
 
 @app.post("/api/bookings/{booking_id}/rebook-offer/decline", dependencies=[Depends(ratelimit.rate_limit("rebook_offer_act", 20, 60))])
