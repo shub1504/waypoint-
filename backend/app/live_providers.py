@@ -720,7 +720,7 @@ def extract_travel_date(text: str) -> Tuple[str, str]:
         mon_str = m_date.group(2).title()
         try:
             dt = datetime.strptime(f"{day_num} {mon_str} {now.year}", "%d %b %Y")
-            if dt < now:
+            if dt.date() < now.date():
                 dt = dt.replace(year=now.year + 1)
             return dt.strftime("%Y-%m-%d"), dt.strftime("%d %b")
         except ValueError:

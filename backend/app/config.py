@@ -29,7 +29,8 @@ USE_SUPABASE = bool(SUPABASE_URL or SUPABASE_JWT_SECRET)
 # Local default: SQLite file. For Azure SQL use (see azure/README.md):
 #   mssql+pyodbc://USER:PASSWORD@SERVER.database.windows.net:1433/waypoint
 #   ?driver=ODBC+Driver+18+for+SQL+Server&Encrypt=yes&TrustServerCertificate=no
-DATABASE_URL = os.getenv("DATABASE_URL") or "sqlite:///./waypoint.db"
+_DEFAULT_DB = (Path(__file__).resolve().parents[1] / "waypoint.db").as_posix()
+DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{_DEFAULT_DB}"
 TRAVEL_AGENT_DATABASE_URL = (
     os.getenv("TRAVEL_AGENT_DATABASE_URL")
     or os.getenv("LANGGRAPH_DATABASE_URL")
@@ -45,10 +46,16 @@ USE_EVENTHUB = bool(EVENTHUB_CONNECTION_STRING)
 # --- LLM & Live Providers -----------------------------------------------
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
 GOOGLE_API_KEY = GEMINI_API_KEY
-GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("MODEL_NAME") or "gemini-3.5-flash-lite"
+_RAW_GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("MODEL_NAME") or "gemini-3.5-flash-lite"
+if _RAW_GEMINI_MODEL == "3.5-flash-lite":
+    _RAW_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL = _RAW_GEMINI_MODEL
+MODEL_NAME = GEMINI_MODEL
 RAILRADAR_API_KEY = os.getenv("RAILRADAR_API_KEY", "")
 HASDATA_API_KEY = os.getenv("HASDATA_API_KEY", "")
 USE_LIVE_DATA = os.getenv("USE_LIVE_DATA", "false").lower() in ("true", "1", "yes")
+GNANI_API_KEY = os.getenv("GNANI_API_KEY", "")
+GNANI_TTS_VOICE = os.getenv("GNANI_TTS_VOICE", "Shivani")
 
 # LangSmith tracing stays OFF by default unless both explicitly enabled and an API key is provided.
 LANGSMITH_API_KEY = (os.getenv("LANGSMITH_API_KEY") or "").strip()

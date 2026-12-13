@@ -53,6 +53,8 @@ def _require_member_id(
 class ChatRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=200)
     message: str = Field(min_length=1, max_length=20_000)
+    reply_language: str | None = None
+    extracted_entities: dict[str, Any] | None = None
 
 
 class ResumeRequest(BaseModel):
@@ -139,6 +141,8 @@ async def chat(request: ChatRequest, member_id: str = Depends(_require_member_id
             request.thread_id,
             {
                 "user_message": request.message,
+                "reply_language": request.reply_language or "en-IN",
+                "extracted_entities": request.extracted_entities or {},
                 "messages": [HumanMessage(content=request.message)],
             },
         ),

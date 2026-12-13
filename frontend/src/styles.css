@@ -3392,6 +3392,242 @@ button.rrow:hover { box-shadow: 0 0 0 2px var(--accent); }
 
 /* ===== END START JOURNEY FEATURE ===== */
 
+/* ===== GNANI VOICE FEATURES ===== */
+.chead-actions {
+  margin-left: auto;
+  display: flex;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-lang-select {
+  padding: 5px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--line, #e2e5ec);
+  background: var(--card, #fff);
+  color: var(--ink, #172033);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.composer .mic-btn {
+  background: var(--soft, #f1f3f7);
+  color: var(--ink, #172033);
+  flex-shrink: 0;
+}
+
+.composer .mic-btn.recording {
+  background: #dc2626;
+  color: #fff;
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+
+.speak-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line, #e2e5ec);
+  background: transparent;
+  color: var(--muted, #687386);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.speak-btn:hover {
+  background: var(--soft, #f1f3f7);
+  color: var(--ink, #172033);
+}
+
+.speak-btn.playing {
+  background: var(--brand, #141111);
+  color: var(--brand-ink, #fff);
+  border-color: transparent;
+}
+
+.voice-err {
+  margin: 6px 14px 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.voice-screen {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 18px 24px;
+  gap: 16px;
+  overflow-y: auto;
+}
+
+.voice-state-pill {
+  padding: 6px 14px;
+  border-radius: 99px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: var(--soft, #f1f3f7);
+  color: var(--ink, #172033);
+}
+
+.voice-state-pill.listening {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.voice-state-pill.thinking {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+
+.voice-state-pill.speaking {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.voice-orb-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0;
+}
+
+.voice-orb {
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--brand, #141111);
+  color: var(--brand-ink, #fff);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.voice-orb:hover:not(:disabled) {
+  transform: scale(1.04);
+}
+
+.voice-orb:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.voice-orb.listening {
+  background: #dc2626;
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+
+.voice-orb.speaking {
+  background: #0f766e;
+}
+
+.voice-transcripts {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.voice-card {
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--card, #fff);
+  box-shadow: var(--shadow-sm, 0 2px 10px rgba(0, 0, 0, 0.05));
+  border: 1px solid var(--line, #e7e9ee);
+}
+
+.voice-card small {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--muted, #687386);
+  margin-bottom: 4px;
+}
+
+.voice-card p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+.voice-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+@keyframes voice-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.45); }
+  50% { box-shadow: 0 0 0 14px rgba(220, 38, 38, 0); }
+}
+
+.details-card {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--soft, #f1f3f7);
+  border: 1px solid var(--line, #e2e5ec);
+  font-size: 12.5px;
+}
+
+.details-card-title {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.details-card-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.details-card-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.details-card-row small {
+  display: block;
+  color: var(--muted, #687386);
+  font-size: 11.5px;
+}
+
+.details-card-note {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted, #687386);
+  font-size: 11px;
+}
+/* ===== END GNANI VOICE FEATURES ===== */
+
 /* ===== SUPABASE AUTH SCREEN ===== */
 .auth-shell {
   min-height: 100dvh;

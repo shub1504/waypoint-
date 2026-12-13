@@ -192,165 +192,45 @@ cd waypoint-
 
 ### 2. Backend
 
-```bash
+### 1. Python Virtual Environment & Backend
+
+Use `.venv` (or `venv`) — both are already ignored in `.gitignore`. Creating it inside `backend/.venv` (or at the repo root `.venv`) works well:
+
+```powershell
 cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-copy .env.example .env      # macOS or Linux: cp .env.example .env
-```
+uvicorn app.main:app --reload          # http://localhost:8000/api/health
 
-Fill in `.env` (see [Configuration](#configuration)), then start the server:
-
-```bash
-python -m uvicorn app.main:app --reload
-```
-
-The API runs on `http://localhost:8000`.
-
-### 3. Frontend
-
-In a second terminal:
-
-```bash
-cd frontend
+cd ../frontend                          # second terminal
 npm install
-npm run dev
+npm run dev                             # http://localhost:5173
 ```
 
-Open the URL Vite prints, usually `http://localhost:5173`. In development, Vite proxies `/api` and `/ws` to the backend on port 8000, so no extra setup is needed.
+Click the scenario buttons. You should see `bus: local  db: sqlite` in the header.
+Run the tests any time: `cd backend && python -m pytest -q`
 
-To check the production build:
+## Then switch on Azure
 
-```bash
-npm run build
-```
+Follow `azure/README.md`, then `tableau/TABLEAU_GUIDE.md`. Nothing in the code changes; the
+`.env` file decides whether it uses the local queue/SQLite or Event Hubs/Azure SQL.
 
-## Configuration
+## Demo order that tells the story
 
-Copy `backend/.env.example` to `backend/.env`. **Never commit real keys.** `.env` files are gitignored.
+1. **Flight cancelled → auto-rebooked**: ₹4,200 original, rebooked at ₹4,900 under a ₹6,720 limit.
+2. **Every option above the ceiling**: Rohan (low budget). Agent refuses to auto-book, asks him.
+3. **Long delay → budget pool**: a freed hotel night lets the flight go above the normal ceiling.
+4. **Hotel overbooked**: picks the stay near the temple, not the cheapest one 4.5 km away.
+5. **Train sold out**: offers a bus or a nearby station, including the extra cab cost.
+6. Show Tableau: stay preferences cluster, decisions by outcome, trip budgets.
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `GEMINI_API_KEY` | For AI chat | Gemini access. `GOOGLE_API_KEY` is accepted as an alias |
-| `GEMINI_MODEL` | No | Defaults to `gemini-3.5-flash-lite` |
-| `RAILRADAR_API_KEY` | For live trains | RailRadar schedules, status and delays |
-| `HASDATA_API_KEY` | For live flights | HasData flight search |
-| `PAYPAL_CLIENT_ID` | For payments | PayPal sandbox client ID |
-| `PAYPAL_CLIENT_SECRET` | For payments | PayPal sandbox secret |
-| `PAYPAL_BASE_URL` | For payments | PayPal sandbox API base URL |
-| `CORS_ORIGINS` | For deployment | Comma-separated allowed frontend origins. Defaults to the local Vite URLs |
-| `DATABASE_URL` | No | Empty means a local SQLite file |
-| `EVENTHUB_CONNECTION_STRING`, `EVENTHUB_NAME` | No | Optional Azure Event Hubs. Leave empty to use the local bus |
-| `LANGSMITH_API_KEY`, `LANGSMITH_TRACING`, `LANGSMITH_PROJECT` | No | Optional LangSmith tracing. Set `LANGSMITH_TRACING=false` outside development |
+Press **Reset demo data** between runs.
 
-How keys are loaded: `config.py` reads `backend/.env` first, then `backend/app/.env`, and values in `backend/app/.env` win if the same name appears in both. Keep each key in only one file.
+## What is mocked
 
-Payments are enabled only when both `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET` are set. Without them the app runs in a no-payment mode.
+Flight, train and hotel inventory is a mock dataset (`backend/app/inventory.py`), since free real
+flight APIs were not usable. `search_transport` and `search_hotels` are the only two functions to
+replace when you get a real supplier API.
+=======
 
-## Running the tests
-
-From `backend`:
-
-```bash
-python -m pytest
-```
-
-Expected result: **44 passed, 1 skipped**. All tests run offline.
-
-The suite assumes PayPal is **not** configured. If your PayPal credentials are loaded, the auto-rebook tests will fail with `Save your PayPal first...`. To run the tests cleanly, temporarily hide the credentials file:
-
-```bash
-ren app\.env .env.off
-python -m pytest
-ren app\.env.off .env
-```
-
-Test files cover payments, the booking and disruption flows, the chat router, the live providers, and the planning agent schemas.
-
-## Demo walkthrough
-
-A short path through the product:
-
-1. **Profile.** Set budget comfort, turn auto-rebook on, and save PayPal on PayPal's sandbox page.
-2. **Fire a disruption** from the demo controls on a booking whose replacement is inside the ceiling. Watch Waypoint rebook, charge the saved PayPal with no popup, and show its reasoning. Open **Transactions** to see the payment.
-3. **Fire a disruption above the ceiling.** The agent stops and waits in **Alerts**. Approve it to trigger authorize and capture.
-4. **Chat.** Try `mujhe kal train se delhi se lucknow jana hai`, then `is 12919 late?`, then `cheapest flight DEL to BOM friday`.
-5. **Explore and Compare** to see every alternative with its guardrail verdict.
-
-Avoid pressing **Reset demo data** during a recording, since it clears the demo state.
-
-## Deploying to Render
-
-**Backend (Web Service)**
-
-- Root directory: `backend`
-- Build command: `pip install -r requirements.txt`
-- Start command: `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- Environment variables: all keys from the table above, plus `CORS_ORIGINS=https://<your-frontend>.onrender.com` and `LANGSMITH_TRACING=false`
-
-**Frontend (Static Site)**
-
-- Root directory: `frontend`
-- Build command: `npm install && npm run build`
-- Publish directory: `dist`
-- Environment variable: `VITE_API_URL=https://<your-backend>.onrender.com` (set before the build, since Vite bakes it in)
-- Rewrite: `/*` to `/index.html`
-
-**Notes**
-
-- The frontend reads `VITE_API_URL` for REST calls and for the WebSocket URL (`https` becomes `wss`). Locally it stays empty and the Vite proxy is used.
-- SQLite data can be lost on restart, so seed the demo data after each deploy.
-- A free instance sleeps when idle. Open the URL once before a demo.
-- If the build fails on `pyodbc`, remove it from `requirements.txt`. SQL Server support is an optional adapter only.
-
-## Security
-
-**In place**
-
-- PayPal runs in **sandbox only**, and the code refuses to start against live PayPal.
-- **The AI never moves money.** The Python guardrail sets the ceiling, and anything above it needs the member's approval.
-- Amounts are computed on the server. A changed fare sent from the browser is ignored.
-- Each PayPal call carries an idempotency key, so a retry cannot charge twice.
-- Failed charges roll back, so no booking is left half-created.
-- Secrets live in `.env` files that are not committed.
-- The chat never invents train fares or seat availability. It points to IRCTC for those.
-
-To report a security issue, see `SECURITY.md`.
-
-## Known limits
-
-This is a hackathon build, and these limits are stated honestly:
-
-- Demo sign-in has **no session tokens yet**, so routes trust the user ID sent by the app.
-- No rate limiting on OTP or payment routes.
-- Live train and flight data come from third-party APIs (RailRadar, HasData), not from IRCTC directly.
-- Live status was cross-checked against IRCTC and Where Is My Train on sample trains, not on every train.
-- The LangGraph planning agent uses Postgres when configured and an in-memory saver otherwise.
-- Azure Event Hubs and SQL Server are optional adapters. The demo uses the local bus and SQLite.
-- The exchange rate is fixed at ₹85 to $1 for the demo.
-
-## Roadmap
-
-- Sign-in tokens and per-user authorization on every route
-- Rate limits on OTP and payment endpoints
-- Disable `/docs` outside development
-- Review the planning agent's payment and approval nodes, turn LangSmith tracing off by default, stop returning raw errors and thread IDs to the browser, and tighten CORS
-- Prompt-injection tests on the chat and the agent
-- Real fares and seat availability
-- Azure Event Hubs and a hosted database for a real deployment
-- Key rotation and a secrets manager
-
-## Team
-
-- **Shubhangi** (@shub): backend, payments, OTP sign in
-- **Aryan** :  live data, chat router, agent development
-- **Muskan**: UI, AG Grid tables, 
-
-## Future enhancements
-
-- Detect disruptions automatically. Replace the demo controls with real triggers: live delay and cancellation feeds, and a watcher that checks upcoming bookings on a schedule.
-- Real notifications. Deliver the alerts through working push, SMS, whatsapp and email channels, with deep links straight to the approval screen.
-- More modes and stays. Add buses, cabs and hotel inventory as first-class options, and use the past-stays signal to rank hotels better.
-- Shared trip pool functionality for group travelling
-- More languages. Extend the Hinglish understanding to other Indian languages, and add voice input for travellers in a hurry.
-- Smarter limits. Let travellers set limits per trip or per booking, and show how much of the trip pool is left.
-- Local travel options triggered once the traveler comes in 500m range of the destined station, airport or bus stop to the actual destination

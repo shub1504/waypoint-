@@ -17,7 +17,8 @@ LANGSMITH_TRACING = _langsmith_req in ("true", "1", "yes") and bool(_langsmith_k
 os.environ["LANGSMITH_TRACING"] = "true" if LANGSMITH_TRACING else "false"
 os.environ["LANGCHAIN_TRACING_V2"] = os.environ["LANGSMITH_TRACING"]
 
-MODEL_NAME = os.getenv("MODEL_NAME") or os.getenv("GEMINI_MODEL") or _local_env.get("MODEL_NAME") or _local_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+_RAW_MODEL = os.getenv("MODEL_NAME") or os.getenv("GEMINI_MODEL") or _local_env.get("MODEL_NAME") or _local_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+MODEL_NAME = "gemini-3.5-flash-lite" if _RAW_MODEL == "3.5-flash-lite" else _RAW_MODEL
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or _local_env.get("GOOGLE_API_KEY") or _local_env.get("GEMINI_API_KEY")
 RAILRADAR_API_KEY = os.getenv("RAILRADAR_API_KEY") or _local_env.get("RAILRADAR_API_KEY") or ""
 HASDATA_API_KEY = os.getenv("HASDATA_API_KEY") or _local_env.get("HASDATA_API_KEY") or ""
