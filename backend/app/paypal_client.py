@@ -61,6 +61,25 @@ def _clean_amount(amount) -> str:
     return str(value)
 
 
+def _app_base_url() -> str:
+    """Return configured frontend origin without trailing slash for PayPal redirects."""
+    base = (getattr(config, "APP_BASE_URL", "") or "http://localhost:5173").strip().rstrip("/")
+    return base or "http://localhost:5173"
+
+
+def _experience_context(success_path: str, cancel_path: str, *, include_checkout_flags: bool = True) -> dict:
+    """Build PayPal experience_context with return/cancel URLs rooted at APP_BASE_URL."""
+    base = _app_base_url()
+    ctx = {
+        "return_url": f"{base}{success_path}",
+        "cancel_url": f"{base}{cancel_path}",
+    }
+    if include_checkout_flags:
+        ctx["user_action"] = "PAY_NOW"
+        ctx["shipping_preference"] = "NO_SHIPPING"
+    return ctx
+
+
 def create_order(amount, description: str, request_id: str | None = None,
                  intent: str = "AUTHORIZE") -> dict:
     """Create a sandbox order. request_id makes retries safe (no double orders)."""
@@ -72,12 +91,7 @@ def create_order(amount, description: str, request_id: str | None = None,
         }],
         "payment_source": {
             "paypal": {
-                "experience_context": {
-                    "return_url": "http://localhost:5173/payment/success",
-                    "cancel_url": "http://localhost:5173/payment/cancel",
-                    "user_action": "PAY_NOW",
-                    "shipping_preference": "NO_SHIPPING",
-                }
+                "experience_context": _experience_context("/payment/success", "/payment/cancel"),
             }
         },
     }
@@ -149,14 +163,6 @@ def void_authorization(authorization_id: str, request_id: str | None = None) -> 
     if not resp.ok:
         raise PayPalError(f"Void failed ({resp.status_code}): {resp.text[:300]}")
 
-_RETURN_CTX = {
-    "return_url": "http://localhost:5173/payment/success",
-    "cancel_url": "http://localhost:5173/payment/cancel",
-    "user_action": "PAY_NOW",
-    "shipping_preference": "NO_SHIPPING",
-}
-
-
 def create_vault_order(amount, description: str, request_id: str | None = None) -> dict:
     """One-time purchase that also saves the member's PayPal for later charges (they approve once)."""
     payload = {
@@ -166,7 +172,7 @@ def create_vault_order(amount, description: str, request_id: str | None = None) 
             "amount": {"currency_code": "USD", "value": _clean_amount(amount)},
         }],
         "payment_source": {"paypal": {
-            "experience_context": _RETURN_CTX,
+            "experience_context": _experience_context("/payment/success", "/payment/cancel"),
             "attributes": {"vault": {
                 "store_in_vault": "ON_SUCCESS",
                 "usage_type": "MERCHANT",
@@ -231,10 +237,11 @@ def create_setup_token(request_id: str | None = None) -> dict:
     payload = {"payment_source": {"paypal": {
         "usage_type": "MERCHANT",
         "customer_type": "CONSUMER",
-        "experience_context": {
-            "return_url": "http://localhost:5173/payment/vault-success",
-            "cancel_url": "http://localhost:5173/payment/vault-cancel",
-        },
+        "experience_context": _experience_context(
+            "/payment/vault-success",
+            "/payment/vault-cancel",
+            include_checkout_flags=False,
+        ),
     }}}
     resp = requests.post(f"{config.PAYPAL_BASE_URL}/v3/vault/setup-tokens", json=payload,
                          headers=_headers(request_id), timeout=15)
