@@ -7,11 +7,12 @@ from app import config
 @pytest.fixture(autouse=True)
 def offline_tests(monkeypatch):
     """Ensure all tests run purely offline without making external LLM or API network calls."""
-    # Ensure offline LLM routing and notifications
+    # Ensure offline LLM routing, notifications, and PayPal sandbox isolation
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("GOOGLE_API_KEY", "")
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")
     monkeypatch.setattr(config, "GOOGLE_API_KEY", "")
+    monkeypatch.setattr(config, "USE_PAYPAL", False)
 
     try:
         from app import notify
