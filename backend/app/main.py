@@ -16,10 +16,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app import agent, auth, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, ratelimit, router, security, trips as trips_mod, voice
+from app import agent, auth, backups, cancel, chat, chat_agent, config, explore, guardrail, journey, live_providers, payments, ratelimit, router, security, trips as trips_mod, voice
 from app.bus import make_bus
 from app.db import engine, init_db, session_scope
-from app.models import Booking, Decision, Member, Payment, Trip, VaultSetup
+from app.models import Booking, BookingBackup, Decision, Member, Payment, Trip, VaultSetup
 from app.paypal_client import PayPalError
 from app.scenarios import SCENARIOS, build_booking_event, build_event
 from app.seed import create_member, seed
@@ -79,8 +79,33 @@ hub = Hub()
 bus = make_bus()
 
 
-def decision_dict(d: Decision) -> dict:
-    return dict(
+def _offer_for_decision(d: Decision, session) -> dict | None:
+    if session is None:
+        return None
+    if d.status in ("NEEDS_APPROVAL", "FALLBACK_OPTIONS"):
+        bak = session.scalar(select(BookingBackup).where(BookingBackup.booking_id == d.booking_id))
+        b = session.get(Booking, d.booking_id)
+        return backups.backup_dict(bak, b, session=session)
+    if d.status == "BOOKING_CANCELLED":
+        bak = session.scalar(select(BookingBackup).where(BookingBackup.booking_id == d.booking_id))
+        b = session.get(Booking, d.booking_id)
+        return backups.backup_dict(bak, b, session=session)
+    if d.status == "TRIP_CANCELLED":
+        items = json.loads(d.options_json) if d.options_json else []
+        ids = [i.get("booking_id") for i in items if i.get("booking_id")]
+        if not ids:
+            return None
+        cancelled = list(session.scalars(select(Booking).where(Booking.id.in_(ids))).all())
+        main_leg = backups.main_leg_booking(cancelled)
+        if main_leg is None:
+            return None
+        bak = session.scalar(select(BookingBackup).where(BookingBackup.booking_id == main_leg.id))
+        return backups.backup_dict(bak, main_leg, session=session)
+    return None
+
+
+def decision_dict(d: Decision, session=None) -> dict:
+    out = dict(
         id=d.id, event_id=d.event_id, member_id=d.member_id, trip_id=d.trip_id, booking_id=d.booking_id,
         event_type=d.event_type, status=d.status, kind=d.kind, payment_type=d.payment_type,
         original_amount=d.original_amount, ceiling=d.ceiling, pool_credit_used=d.pool_credit_used,
@@ -90,6 +115,10 @@ def decision_dict(d: Decision) -> dict:
         latency_ms=d.latency_ms, created_at=d.created_at.isoformat() + "Z",
         resolved_at=d.resolved_at.isoformat() + "Z" if d.resolved_at else None,
     )
+    offer = _offer_for_decision(d, session)
+    if offer is not None:
+        out["rebook_offer"] = offer
+    return out
 
 
 async def on_event(payload: dict) -> None:
@@ -102,7 +131,7 @@ async def on_event(payload: dict) -> None:
     def work():
         with session_scope() as s:
             d = agent.handle_event(s, payload)
-            return decision_dict(d) if d else None
+            return decision_dict(d, s) if d else None
 
     try:
         out = await asyncio.to_thread(work)
@@ -699,7 +728,8 @@ async def cancel_now(body: CancelIn, current_mid: str = Depends(auth.current_mem
                 b = auth.require_owned(s, Booking, body.booking_id, current_mid)
                 if b.trip_id != body.trip_id:
                     raise HTTPException(404, "Unknown booking")
-            out = decision_dict(cancel.apply(s, body.trip_id, body.booking_id, body.reason, body.note))
+            d = cancel.apply(s, body.trip_id, body.booking_id, body.reason, body.note)
+            out = decision_dict(d, s)
     except (ValueError, IndexError) as e:
         raise HTTPException(400, str(e))
     await hub.send_to_member(current_mid, {"type": "decision", "data": out})
@@ -713,7 +743,47 @@ def decisions(current_mid: str = Depends(auth.current_member_id)):
         rows = s.scalars(
             select(Decision).where(Decision.member_id == current_mid).order_by(Decision.id.desc()).limit(50)
         ).all()
-        return [decision_dict(d) for d in rows]
+        return [decision_dict(d, s) for d in rows]
+
+
+@app.get("/api/bookings/{booking_id}/rebook-offer", dependencies=[Depends(ratelimit.rate_limit("rebook_offer_read", 30, 60))])
+def get_rebook_offer(booking_id: str, current_mid: str = Depends(auth.current_member_id)):
+    with session_scope() as s:
+        b = auth.require_owned(s, Booking, booking_id, current_mid)
+        if b.status not in ("CANCELLED", "ACTIVE"):
+            raise HTTPException(400, "This booking has already been replaced")
+        repl = s.scalar(select(Booking.id).where(Booking.replaces_id == b.id, Booking.status == "ACTIVE"))
+        if repl:
+            raise HTTPException(400, "This booking has already been rebooked")
+        bak = backups.get_or_refresh_offer(s, b.id, force_refresh=True)
+        out = backups.backup_dict(bak, b)
+        if out is None:
+            raise HTTPException(404, "No rebooking offer available")
+        out["paypal_saved"] = payments.has_saved_paypal(s, current_mid)
+        out["paypal_configured"] = bool(config.USE_PAYPAL)
+        out["manual_old_booking"] = bool(
+            b.payment_type == "PREPAID"
+            and s.scalar(select(Payment.id).where(Payment.booking_id == b.id)) is None
+        )
+        return out
+
+
+@app.post("/api/bookings/{booking_id}/rebook-offer/decline", dependencies=[Depends(ratelimit.rate_limit("rebook_offer_act", 20, 60))])
+async def decline_rebook_offer(booking_id: str, current_mid: str = Depends(auth.current_member_id)):
+    updated_decision = None
+    with session_scope() as s:
+        b = auth.require_owned(s, Booking, booking_id, current_mid)
+        bak = backups.decline_offer(s, b.id)
+        if bak and bak.decision_id:
+            dec = s.get(Decision, bak.decision_id)
+            if dec and dec.status in ("NEEDS_APPROVAL", "FALLBACK_OPTIONS"):
+                dec = agent.decline(s, dec.id)
+                updated_decision = decision_dict(dec, s)
+        out = {"ok": True, "offer": backups.backup_dict(bak, b)}
+    if updated_decision is not None:
+        await hub.send_to_member(current_mid, {"type": "decision", "data": updated_decision})
+    await hub.send_to_member(current_mid, {"type": "trips_changed"})
+    return out
 
 
 if config.IS_DEV:
@@ -765,7 +835,7 @@ def _answer(fn, *args, owner_mid: str | None = None, decision_id: int | None = N
                 auth.require_owned(s, Decision, decision_id, owner_mid)
             if owner_mid is not None and booking_id is not None:
                 auth.require_owned(s, Booking, booking_id, owner_mid)
-            return decision_dict(fn(s, *args))
+            return decision_dict(fn(s, *args), s)
     except (ValueError, IndexError) as e:
         raise HTTPException(400, str(e))
 

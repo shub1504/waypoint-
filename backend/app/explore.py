@@ -10,8 +10,8 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import agent, guardrail, relevance
-from app.models import Booking, BookingHistory, Decision, Member, Trip, utcnow
+from app import agent, backups, guardrail, relevance
+from app.models import Booking, BookingBackup, BookingHistory, Decision, Member, Trip, utcnow
 
 
 def booking_dict(b: Booking) -> dict:
@@ -136,6 +136,12 @@ def bookings_payload(session: Session, member_id: str) -> dict:
         select(Booking).where(Booking.trip_id.in_(list(trips) or [""])).order_by(Booking.created_at, Booking.id)
     ).all()
     by_id = {b.id: b for b in rows}
+    baks = {
+        row.booking_id: row
+        for row in session.scalars(
+            select(BookingBackup).where(BookingBackup.booking_id.in_([b.id for b in rows] or [""]))
+        ).all()
+    }
 
     def root(b: Booking) -> Booking:
         while b.replaces_id and b.replaces_id in by_id:
@@ -162,6 +168,8 @@ def bookings_payload(session: Session, member_id: str) -> dict:
                 mine = next((i for i in info.get("items", []) if i["booking_id"] == b.id), {})
                 item["cancelled"] = dict(reason=info.get("reason_label"), note=info.get("note"),
                                          refund=mine.get("refund"), refund_note=mine.get("note"))
+                if repl is None:
+                    item["rebook_offer"] = backups.backup_dict(baks.get(b.id), b)
             old.append(item)
     past = session.scalars(
         select(BookingHistory).where(BookingHistory.member_id == member_id).order_by(BookingHistory.stayed_on.desc())

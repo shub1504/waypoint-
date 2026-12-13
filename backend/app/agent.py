@@ -303,6 +303,14 @@ def _finish(session: Session, event: DisruptionEvent, member: Member, trip: Trip
     d.notification = notify.compose(member, trip, booking, d)
     session.add(d)
     session.flush()
+    if d.status in ("NEEDS_APPROVAL", "FALLBACK_OPTIONS"):
+        from app import backups
+        backups.sync_offer_from_disruption(session, d, booking)
+    elif d.status == "AUTO_BOOKED":
+        repl = session.scalar(select(Booking).where(Booking.replaces_id == booking.id).order_by(Booking.created_at.desc()))
+        if repl is not None:
+            from app import backups
+            backups.prepare_backup(session, repl.id)
     return d
 
 
@@ -328,6 +336,8 @@ def decline(session: Session, decision_id: int) -> Decision:
     if d is None or d.status not in ("NEEDS_APPROVAL", "FALLBACK_OPTIONS"):
         raise ValueError("Decision is not waiting for an answer")
     d.status, d.resolved_at = "DECLINED", utcnow()
+    from app import backups
+    backups.decline_offer(session, d.booking_id)
     return d
 
 

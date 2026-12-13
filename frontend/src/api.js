@@ -23,7 +23,10 @@ export async function api(path, opts = {}) {
   });
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));
-    throw new Error(e.detail || r.statusText);
+    const err = new Error(e.detail || r.statusText);
+    err.status = r.status;
+    err.payload = e;
+    throw err;
   }
   return r.json();
 }

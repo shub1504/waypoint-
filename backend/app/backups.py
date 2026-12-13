@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import agent, config, explore, guardrail, journey
-from app.models import Booking, BookingBackup, Member, Trip, utcnow
+from app.models import Booking, BookingBackup, Member, Payment, Trip, utcnow
 
 log = logging.getLogger("waypoint.backups")
 
@@ -280,7 +280,7 @@ def ensure_backup(session: Session, booking_id: str) -> BookingBackup | None:
     return prepare_backup(session, booking_id)
 
 
-def backup_dict(row: BookingBackup | None, booking: Booking | None = None) -> dict | None:
+def backup_dict(row: BookingBackup | None, booking: Booking | None = None, session: Session | None = None) -> dict | None:
     if row is None:
         return None
     now = utcnow()
@@ -291,7 +291,7 @@ def backup_dict(row: BookingBackup | None, booking: Booking | None = None) -> di
         and abs(float(row.price) - float(row.previous_price)) > 0.01
     )
     opt = json.loads(row.option_json) if row.option_json else {}
-    return {
+    out = {
         "id": row.id,
         "booking_id": row.booking_id,
         "trip_id": row.trip_id,
@@ -317,3 +317,101 @@ def backup_dict(row: BookingBackup | None, booking: Booking | None = None) -> di
         "expires_at": row.expires_at.isoformat() + "Z" if row.expires_at else None,
         "expired": expired,
     }
+    if session is not None and booking is not None:
+        from app import payments
+        out["paypal_saved"] = payments.has_saved_paypal(session, row.member_id)
+        out["paypal_configured"] = bool(config.USE_PAYPAL)
+        out["manual_old_booking"] = bool(
+            booking.payment_type == "PREPAID"
+            and session.scalar(select(Payment.id).where(Payment.booking_id == booking.id)) is None
+        )
+    return out
+
+
+def sync_offer_from_disruption(session: Session, decision, booking: Booking) -> BookingBackup | None:
+    """Attach/sync a single rebook offer when a disruption occurs without auto-rebooking (Q2)."""
+    trip = session.get(Trip, booking.trip_id)
+    if trip is None:
+        return None
+    now = utcnow()
+    existing = session.scalar(select(BookingBackup).where(BookingBackup.booking_id == booking.id))
+    prev_price = existing.price if existing is not None else None
+
+    opt = None
+    if decision.chosen_json:
+        opt = json.loads(decision.chosen_json)
+    elif decision.options_json:
+        opts = json.loads(decision.options_json)
+        if opts:
+            allowed = [o for o in opts if o.get("allowed") or o.get("within_guardrail")]
+            opt = min(allowed, key=lambda o: float(o["total_cost"])) if allowed else min(opts, key=lambda o: float(o["total_cost"]))
+
+    if opt is None:
+        return prepare_backup(session, booking.id, force_refresh=True, for_offer=True, decision_id=decision.id)
+
+    verdict = opt.get("verdict") or {}
+    allowed_flag = verdict.get("allowed")
+    if allowed_flag is None:
+        allowed_flag = opt.get("allowed")
+    if allowed_flag is None:
+        allowed_flag = opt.get("within_guardrail", False)
+    reason_text = str(verdict.get("reason") or opt.get("guardrail_note") or opt.get("note") or "")
+    travel_date = _extract_travel_date(booking, trip)
+
+    row = existing or BookingBackup(
+        booking_id=booking.id,
+        member_id=decision.member_id,
+        trip_id=booking.trip_id,
+        paypal_request_key=uuid.uuid4().hex,
+    )
+    row.paypal_request_key = uuid.uuid4().hex
+    row.decision_id = decision.id
+    row.status = "OFFERED"
+    row.option_label = str(opt.get("label") or decision.chosen_label or "")[:200]
+    row.option_json = json.dumps(opt)
+    row.travel_date = travel_date
+    row.departure_time = _option_time(opt, opt.get("kind") or booking.kind)
+    row.price = float(opt["total_cost"])
+    row.previous_price = prev_price
+    row.source = opt.get("source") or "simulated"
+    row.within_limit = bool(allowed_flag)
+    row.limit_reason = reason_text
+    row.provider_error = None
+    row.checked_at = now
+    row.expires_at = now + timedelta(minutes=OFFER_TTL_MINUTES)
+    session.add(row)
+    session.flush()
+    return row
+
+
+def get_or_refresh_offer(session: Session, booking_id: str, *, force_refresh: bool = False) -> BookingBackup | None:
+    """Return an active offer for a cancelled/disrupted booking, re-checking if missing or expired."""
+    row = session.scalar(select(BookingBackup).where(BookingBackup.booking_id == booking_id))
+    now = utcnow()
+    needs_refresh = (
+        force_refresh
+        or row is None
+        or row.status in ("READY", "DECLINED", "EXPIRED", "FAILED")
+        or (row.status == "OFFERED" and row.expires_at is not None and now > row.expires_at)
+    )
+    if needs_refresh and (row is None or row.status != "ACCEPTED"):
+        return prepare_backup(session, booking_id, force_refresh=True, for_offer=True)
+    return row
+
+
+def decline_offer(session: Session, booking_id: str) -> BookingBackup | None:
+    """Mark offer declined on 'No, keep it cancelled' or box close (never books or charges)."""
+    row = session.scalar(select(BookingBackup).where(BookingBackup.booking_id == booking_id))
+    if row is None or row.status == "ACCEPTED":
+        return row
+    row.status = "DECLINED"
+    session.flush()
+    return row
+
+
+def main_leg_booking(bookings: list[Booking]) -> Booking | None:
+    """Q1 whole-trip cancel: offer rebooking for the main flight/train leg only."""
+    return (
+        next((b for b in bookings if b.kind == "FLIGHT"), None)
+        or next((b for b in bookings if b.kind == "TRAIN"), None)
+    )

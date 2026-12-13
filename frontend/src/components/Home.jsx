@@ -5,6 +5,7 @@ import { useUI } from "../ui.js";
 import { Icon } from "./Icons.jsx";
 import Avatar from "./Avatar.jsx";
 import Matrix, { optionCols, optionRows } from "./Matrix.jsx";
+import RebookOffer from "./RebookOffer.jsx";
 import { TripSheet } from "./TripCard.jsx";
 
 const WAITING = ["NEEDS_APPROVAL", "FALLBACK_OPTIONS"];
@@ -235,23 +236,29 @@ function Post({ d, orig }) {
         )}
       </div>
 
-      {d.status === "NEEDS_APPROVAL" && (
-        <div className="cta">
-          <button className="btn primary" onClick={() => act(() => post(`/api/decisions/${d.id}/approve`))}>Approve {inr(d.chosen_amount)}</button>
-          <button className="btn" onClick={() => act(() => post(`/api/decisions/${d.id}/decline`))}>Decline</button>
-        </div>
-      )}
-      {fallback && (
-        <div className="cta col">
-          {d.options.length === 0 && <p className="sub">No alternatives found. Support will contact you.</p>}
-          {d.options.map((o, i) => (
-            <button key={i} className="opt" onClick={() => act(() => post(`/api/decisions/${d.id}/choose/${i}`))}>
-              <span>{o.label}</span><b>{inr(o.total_cost)}</b>
-              <small className={o.allowed ?? o.within_guardrail ? "ok" : "over"}>{(o.allowed ?? o.within_guardrail) ? "within your limit" : "above your limit"} · {o.via}</small>
-            </button>
-          ))}
-          <button className="btn" onClick={() => act(() => post(`/api/decisions/${d.id}/decline`))}>None of these</button>
-        </div>
+      {(d.status === "NEEDS_APPROVAL" || fallback) && d.rebook_offer ? (
+        <RebookOffer initialOffer={d.rebook_offer} decisionId={d.id} compact />
+      ) : (
+        <>
+          {d.status === "NEEDS_APPROVAL" && (
+            <div className="cta">
+              <button className="btn primary" onClick={() => act(() => post(`/api/decisions/${d.id}/approve`))}>Approve {inr(d.chosen_amount)}</button>
+              <button className="btn" onClick={() => act(() => post(`/api/decisions/${d.id}/decline`))}>Decline</button>
+            </div>
+          )}
+          {fallback && (
+            <div className="cta col">
+              {d.options.length === 0 && <p className="sub">No alternatives found. Support will contact you.</p>}
+              {d.options.map((o, i) => (
+                <button key={i} className="opt" onClick={() => act(() => post(`/api/decisions/${d.id}/choose/${i}`))}>
+                  <span>{o.label}</span><b>{inr(o.total_cost)}</b>
+                  <small className={o.allowed ?? o.within_guardrail ? "ok" : "over"}>{(o.allowed ?? o.within_guardrail) ? "within your limit" : "above your limit"} · {o.via}</small>
+                </button>
+              ))}
+              <button className="btn" onClick={() => act(() => post(`/api/decisions/${d.id}/decline`))}>None of these</button>
+            </div>
+          )}
+        </>
       )}
 
       {!cancelled && <div className="actions">

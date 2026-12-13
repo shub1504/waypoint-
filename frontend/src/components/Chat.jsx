@@ -3,6 +3,7 @@ import { KIND_ICON, STATUS, ago, authHeaders, get, inr, post } from "../api.js";
 import { useUI } from "../ui.js";
 import { createWavRecorder } from "../utils/audioRecorder.js";
 import { Icon } from "./Icons.jsx";
+import RebookOffer from "./RebookOffer.jsx";
 
 const VOICE_LANGUAGES = [
   { code: "hi-IN,en-IN", label: "Hindi + English" },
@@ -995,7 +996,15 @@ export default function Chat() {
                 </div>
                 <FormattedText text={m.text || ""} />
                 {m.details && <DetailsCard details={m.details} />}
-                {(m.actions || []).map((a, k) => <ActionCard key={k} a={a} />)}
+                {(m.actions || []).map((a, k) => (
+                  <ActionCard
+                    key={k}
+                    a={a}
+                    onPrompt={(txt) => {
+                      if (voiceMode) playSpeech(txt, "voice-mode", detectedLang);
+                    }}
+                  />
+                ))}
               </div>
             </div>
           )
@@ -1248,17 +1257,37 @@ function DetailsCard({ details }) {
   );
 }
 
-function ActionCard({ a }) {
+function ActionCard({ a, onPrompt }) {
   const ui = useUI();
   const [st, setSt] = useState("idle");
+  const [rebookOffer, setRebookOffer] = useState(null);
   const confirm = async () => {
     setSt("busy");
     try {
-      if (a.type === "switch") await post(`/api/bookings/${a.booking_id}/switch`, { label: a.label });
-      else await post("/api/cancel", { trip_id: a.trip_id, booking_id: a.booking_id, reason: a.reason, note: a.note || "" });
-      setSt("done");
+      if (a.type === "switch") {
+        await post(`/api/bookings/${a.booking_id}/switch`, { label: a.label });
+        setSt("done");
+      } else {
+        const res = await post("/api/cancel", { trip_id: a.trip_id, booking_id: a.booking_id, reason: a.reason, note: a.note || "" });
+        if (res && res.rebook_offer) {
+          setRebookOffer(res.rebook_offer);
+          setSt("rebook");
+          if (onPrompt) {
+            const o = res.rebook_offer;
+            const promptMsg = o.available
+              ? `Would you like to rebook? Your best available rebooking option is ${o.option_label} at price ${Math.round(o.price)} rupees on ${o.date || "the upcoming date"}.`
+              : "Would you like to rebook? No available rebooking option was found right now.";
+            onPrompt(promptMsg);
+          }
+        } else {
+          setSt("done");
+        }
+      }
     } catch (e) { ui.toast(e.message); setSt("idle"); }
   };
+  if (st === "rebook" && rebookOffer) {
+    return <RebookOffer initialOffer={rebookOffer} compact onDone={() => setSt("done")} />;
+  }
   return (
     <div className={"acard " + (a.warn ? "warn" : "")}>
       <b>{a.title}</b>
