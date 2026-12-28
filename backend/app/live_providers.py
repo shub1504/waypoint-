@@ -12,8 +12,11 @@ import concurrent.futures
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import difflib
+from email.utils import parsedate_to_datetime
 import logging
+import random
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -28,7 +31,18 @@ RAILRADAR_BASE_URL = "https://api.railradar.in/v1"
 HASDATA_FLIGHTS_URL = "https://api.hasdata.com/scrape/google/flights"
 
 CACHE_TTL_SECONDS = 90  # 60-120s TTL
-_CACHE: Dict[str, tuple[float, Any]] = {}
+_CACHE: Dict[str, tuple[float, float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: Optional[httpx.Client] = None
+
+_HASDATA_SEM_LOCK = threading.Lock()
+_HASDATA_SEM: Optional[threading.BoundedSemaphore] = None
+_HASDATA_SEM_LIMIT: int = 0
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_FLIGHTS: Dict[str, tuple[threading.Event, Dict[str, Any]]] = {}
 
 # Major Indian cities with multiple railway stations
 CITY_STATIONS: dict[str, list[str]] = {
@@ -84,8 +98,15 @@ CITY_STATIONS: dict[str, list[str]] = {
     "bengal": ["HWH", "SDAH", "NJP"],
     "odisha": ["BBS", "PURI", "CTC"],
     "orissa": ["BBS", "PURI", "CTC"],
-    "assam": ["GHY"],
-    "haryana": ["UMB", "CDG"],
+    "assam": ["GHY", "DBRG", "TSK"],
+    "haryana": ["UMB", "CDG", "GGN", "FDB", "ROK", "PNP"],
+    "ayodhya": ["AY", "FD"],
+    "ranchi": ["RNC", "HTE"],
+    "jharkhand": ["RNC", "TATA", "DHN", "BKSC"],
+    "chhattisgarh": ["R", "BSP", "DURG"],
+    "andhra pradesh": ["VSKP", "BZA", "TPTY", "GNT", "RJY"],
+    "telangana": ["HYB", "SC", "KCG", "WL", "KZJ"],
+    "tirupati": ["TPTY", "RU"],
 }
 
 # Individual specific station names that mean a single specific station (do NOT expand to whole city)
@@ -393,6 +414,184 @@ STATION_MAP = {
     "sur": "SUR",
     "kolhapur": "KOP",
     "kop": "KOP",
+    "ghaziabad": "GZB",
+    "gzb": "GZB",
+    "faridabad": "FDB",
+    "fdb": "FDB",
+    "gurugram": "GGN",
+    "gurgaon": "GGN",
+    "ggn": "GGN",
+    "rohtak": "ROK",
+    "rok": "ROK",
+    "rewari": "RE",
+    "saharanpur": "SRE",
+    "sre": "SRE",
+    "tundla": "TDL",
+    "tdl": "TDL",
+    "etawah": "ETW",
+    "etw": "ETW",
+    "ayodhya cantt": "FD",
+    "ayodhya dham": "AY",
+    "sultanpur": "SLN",
+    "sln": "SLN",
+    "pratapgarh": "PBH",
+    "pbh": "PBH",
+    "banaras": "BSBS",
+    "bsbs": "BSBS",
+    "manduadih": "MUV",
+    "muv": "MUV",
+    "ballia": "BUI",
+    "bui": "BUI",
+    "azamgarh": "AMH",
+    "amh": "AMH",
+    "gonda": "GD",
+    "basti": "BST",
+    "bst": "BST",
+    "lalkuan": "LKU",
+    "lku": "LKU",
+    "firozpur": "FZR",
+    "fzr": "FZR",
+    "itarsi": "ET",
+    "katni": "KTE",
+    "kte": "KTE",
+    "satna": "STA",
+    "sta": "STA",
+    "bina": "BINA",
+    "ratlam": "RTM",
+    "rtm": "RTM",
+    "nagda": "NAD",
+    "nad": "NAD",
+    "khandwa": "KHD",
+    "khd": "KHD",
+    "akola": "AK",
+    "amravati": "AMI",
+    "ami": "AMI",
+    "wardha": "WR",
+    "nanded": "NED",
+    "ned": "NED",
+    "manmad": "MMR",
+    "mmr": "MMR",
+    "jalgaon": "JL",
+    "latur": "LUR",
+    "lur": "LUR",
+    "satara": "STR",
+    "str": "STR",
+    "miraj": "MRJ",
+    "mrj": "MRJ",
+    "vapi": "VAPI",
+    "valsad": "BL",
+    "bharuch": "BH",
+    "anand": "ANND",
+    "annd": "ANND",
+    "navsari": "NVS",
+    "nvs": "NVS",
+    "gandhidham": "GIMB",
+    "gimb": "GIMB",
+    "bhuj": "BHUJ",
+    "okha": "OKHA",
+    "dwarka": "DWK",
+    "dwk": "DWK",
+    "veraval": "VRL",
+    "somnath": "VRL",
+    "vrl": "VRL",
+    "sawai madhopur": "SWM",
+    "swm": "SWM",
+    "abu road": "ABR",
+    "abr": "ABR",
+    "chittorgarh": "COR",
+    "cor": "COR",
+    "bhilwara": "BHL",
+    "bhl": "BHL",
+    "alwar": "ALW",
+    "alw": "ALW",
+    "hatia": "HTE",
+    "hte": "HTE",
+    "jharsuguda": "JSG",
+    "jsg": "JSG",
+    "sambalpur": "SBP",
+    "sbp": "SBP",
+    "kharagpur": "KGP",
+    "kgp": "KGP",
+    "barddhaman": "BWN",
+    "burdwan": "BWN",
+    "bwn": "BWN",
+    "jasidih": "JSME",
+    "deoghar": "JSME",
+    "jsme": "JSME",
+    "bhagalpur": "BGP",
+    "bgp": "BGP",
+    "muzaffarpur": "MFP",
+    "mfp": "MFP",
+    "darbhanga": "DBG",
+    "dbg": "DBG",
+    "samastipur": "SPJ",
+    "spj": "SPJ",
+    "barauni": "BJU",
+    "bju": "BJU",
+    "katihar": "KIR",
+    "kir": "KIR",
+    "malda": "MLDT",
+    "mldt": "MLDT",
+    "kishanganj": "KNE",
+    "kne": "KNE",
+    "dibrugarh": "DBRG",
+    "dbrg": "DBRG",
+    "tinsukia": "TSK",
+    "tsk": "TSK",
+    "dimapur": "DMV",
+    "dmv": "DMV",
+    "silchar": "SCL",
+    "scl": "SCL",
+    "agartala": "AGTL",
+    "agtl": "AGTL",
+    "renigunta": "RU",
+    "gudur": "GDR",
+    "gdr": "GDR",
+    "nellore": "NLR",
+    "nlr": "NLR",
+    "ongole": "OGL",
+    "ogl": "OGL",
+    "guntur": "GNT",
+    "gnt": "GNT",
+    "rajahmundry": "RJY",
+    "rjy": "RJY",
+    "samalkot": "SLO",
+    "slo": "SLO",
+    "kakinada": "CCT",
+    "cct": "CCT",
+    "kazipet": "KZJ",
+    "kzj": "KZJ",
+    "khammam": "KMT",
+    "kmt": "KMT",
+    "nizamabad": "NZB",
+    "nzb": "NZB",
+    "guntakal": "GTL",
+    "gtl": "GTL",
+    "dharmavaram": "DMM",
+    "dmm": "DMM",
+    "anantapur": "ATP",
+    "atp": "ATP",
+    "jolarpettai": "JTJ",
+    "jtj": "JTJ",
+    "tiruppur": "TUP",
+    "tup": "TUP",
+    "nagercoil": "NCJ",
+    "ncj": "NCJ",
+    "kanyakumari": "CAPE",
+    "cape": "CAPE",
+    "rameswaram": "RMM",
+    "rmm": "RMM",
+    "dindigul": "DG",
+    "kasaragod": "KGQ",
+    "kgq": "KGQ",
+    "udupi": "UD",
+    "karwar": "KAWR",
+    "kawr": "KAWR",
+    "hosapete": "HPT",
+    "hampi": "HPT",
+    "hpt": "HPT",
+    "davangere": "DVG",
+    "dvg": "DVG",
 }
 
 AIRPORT_MAP = {
@@ -459,41 +658,166 @@ AIRPORT_MAP = {
 }
 
 
+def _get_http_client() -> httpx.Client:
+    """Return a shared, pooled httpx.Client for connection reuse."""
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                follow_redirects=True,
+            )
+        return _HTTP_CLIENT
+
+
+def _get_hasdata_semaphore() -> threading.BoundedSemaphore:
+    """Return the process-wide HasData concurrency limiter matching HASDATA_MAX_CONCURRENCY."""
+    global _HASDATA_SEM, _HASDATA_SEM_LIMIT
+    limit = max(1, int(config.HASDATA_MAX_CONCURRENCY))
+    with _HASDATA_SEM_LOCK:
+        if _HASDATA_SEM is None or _HASDATA_SEM_LIMIT != limit:
+            _HASDATA_SEM = threading.BoundedSemaphore(limit)
+            _HASDATA_SEM_LIMIT = limit
+        return _HASDATA_SEM
+
+
 def _cache_get(key: str) -> Optional[Any]:
     now = time.time()
-    if key in _CACHE:
-        ts, val = _CACHE[key]
-        if now - ts <= CACHE_TTL_SECONDS:
-            return deepcopy(val)
-        _CACHE.pop(key, None)
+    with _CACHE_LOCK:
+        entry = _CACHE.get(key)
+        if entry is not None:
+            ts, ttl, val = entry
+            if now - ts <= ttl:
+                return deepcopy(val)
+            _CACHE.pop(key, None)
     return None
 
 
-def _cache_set(key: str, val: Any) -> None:
-    _CACHE[key] = (time.time(), deepcopy(val))
+def _cache_set(key: str, val: Any, ttl_seconds: Optional[float] = None) -> None:
+    ttl = float(ttl_seconds if ttl_seconds is not None else CACHE_TTL_SECONDS)
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), ttl, deepcopy(val))
 
 
 def clear_cache() -> None:
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def _parse_retry_after(val: Optional[str], cap_s: float = 8.0) -> Optional[float]:
+    """Parse Retry-After header (seconds or HTTP-date) into bounded wait seconds."""
+    if not val:
+        return None
+    s = val.strip()
+    try:
+        secs = float(s)
+        return max(0.1, min(cap_s, secs))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.1, min(cap_s, delta))
+    except Exception:
+        return None
 
 
 def _http_get_with_retry(url: str, headers: dict, params: dict, timeout: float = 8.0) -> httpx.Response:
-    """GET request with timeout <= 8s and 1 retry."""
+    """GET request using pooled httpx.Client with timeout and 1 transient retry."""
     last_exc = None
+    client = _get_http_client()
     for attempt in range(2):
         try:
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.get(url, headers=headers, params=params)
-                if resp.status_code == 429 and attempt == 0:
-                    time.sleep(1.2)
-                    continue
-                return resp
+            resp = client.get(url, headers=headers, params=params, timeout=timeout)
+            if resp.status_code == 429 and attempt == 0:
+                wait_s = _parse_retry_after(resp.headers.get("Retry-After")) or 1.2
+                time.sleep(wait_s)
+                continue
+            return resp
         except (httpx.TimeoutException, httpx.NetworkError, httpx.TransportError) as exc:
             last_exc = exc
             if attempt == 0:
                 time.sleep(0.3)
                 continue
     raise last_exc or RuntimeError("HTTP request failed after retry")
+
+
+_DEFAULT_HTTP_GET = _http_get_with_retry
+
+
+def _hasdata_get_with_retry(
+    url: str,
+    headers: dict,
+    params: dict,
+    timeout: float,
+    max_retries: int,
+) -> httpx.Response:
+    """Serialized HasData GET respecting concurrency=1, Retry-After, and jittered backoff."""
+    sem = _get_hasdata_semaphore()
+    if _http_get_with_retry is not _DEFAULT_HTTP_GET:
+        with sem:
+            return _http_get_with_retry(url, headers=headers, params=params, timeout=timeout)
+    client = _get_http_client()
+    last_exc: Optional[Exception] = None
+    attempts = max(1, max_retries + 1)
+
+    with sem:
+        for attempt in range(1, attempts + 1):
+            t0 = time.perf_counter()
+            try:
+                resp = client.get(url, headers=headers, params=params, timeout=timeout)
+                api_ms = round((time.perf_counter() - t0) * 1000, 1)
+                if resp.status_code in (429, 502, 503, 504) and attempt < attempts:
+                    ra = _parse_retry_after(resp.headers.get("Retry-After"))
+                    backoff = min(6.0, (0.8 * (2 ** (attempt - 1))) + random.uniform(0.1, 0.4))
+                    wait_s = ra if ra is not None else backoff
+                    log.warning(
+                        "HasData retryable status | status=%d | attempt=%d/%d | wait_s=%.2f | api_ms=%.1f",
+                        resp.status_code,
+                        attempt,
+                        attempts,
+                        wait_s,
+                        api_ms,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                log.info(
+                    "HasData HTTP done | status=%d | attempt=%d/%d | api_ms=%.1f",
+                    resp.status_code,
+                    attempt,
+                    attempts,
+                    api_ms,
+                )
+                return resp
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                api_ms = round((time.perf_counter() - t0) * 1000, 1)
+                log.warning(
+                    "HasData request timed out (remote job may still be running) | attempt=%d/%d | timeout_s=%.1f | api_ms=%.1f",
+                    attempt,
+                    attempts,
+                    timeout,
+                    api_ms,
+                )
+                if attempt < attempts:
+                    time.sleep(1.0 + random.uniform(0.1, 0.3))
+                    continue
+            except (httpx.NetworkError, httpx.TransportError) as exc:
+                last_exc = exc
+                api_ms = round((time.perf_counter() - t0) * 1000, 1)
+                log.warning(
+                    "HasData transport error | attempt=%d/%d | api_ms=%.1f | err=%s",
+                    attempt,
+                    attempts,
+                    api_ms,
+                    exc,
+                )
+                if attempt < attempts:
+                    time.sleep(min(4.0, (0.6 * (2 ** (attempt - 1))) + random.uniform(0.05, 0.25)))
+                    continue
+    raise last_exc or RuntimeError("HasData request failed after retries")
 
 
 def _lookup_station_railradar(query: str) -> List[str]:
@@ -1171,7 +1495,8 @@ def train_live_status(train_number: str) -> dict:
 
 
 def search_flights_live(origin: str, destination: str, date: str = "") -> dict:
-    """Search live flights via HasData Google Flights scraper API with INR currency."""
+    """Search live flights via HasData Google Flights API with concurrency=1, deduplication, and TTL cache."""
+    t_start = time.perf_counter()
     fetched_at = datetime.now(timezone.utc).isoformat()
     orig_code = resolve_airport_code(origin)
     dest_code = resolve_airport_code(destination)
@@ -1189,9 +1514,23 @@ def search_flights_live(origin: str, destination: str, date: str = "") -> dict:
             "note": "Please specify major airport codes or city names (e.g. DEL, BOM, BLR).",
         }
 
+    if not date:
+        try:
+            now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        except Exception:
+            now_ist = datetime.now()
+        date = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
+
     cache_key = f"flights:{orig_code}:{dest_code}:{date}"
     cached = _cache_get(cache_key)
     if cached is not None:
+        log.info(
+            "Flights lookup | route=%s->%s | date=%s | cache_hit=True | dedup_hit=False | total_ms=%.1f",
+            orig_code,
+            dest_code,
+            date,
+            round((time.perf_counter() - t_start) * 1000, 1),
+        )
         return cached
 
     key = config.HASDATA_API_KEY
@@ -1207,12 +1546,29 @@ def search_flights_live(origin: str, destination: str, date: str = "") -> dict:
             "note": "Live flight data cannot be fetched without an API key.",
         }
 
-    if not date:
-        try:
-            now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
-        except Exception:
-            now_ist = datetime.now()
-        date = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
+    # In-flight request deduplication for identical flight searches
+    is_leader = False
+    with _INFLIGHT_LOCK:
+        existing = _INFLIGHT_FLIGHTS.get(cache_key)
+        if existing is None:
+            evt = threading.Event()
+            holder: Dict[str, Any] = {}
+            _INFLIGHT_FLIGHTS[cache_key] = (evt, holder)
+            is_leader = True
+        else:
+            evt, holder = existing
+
+    if not is_leader:
+        evt.wait(timeout=max(5.0, config.HASDATA_TIMEOUT_S * (config.HASDATA_MAX_RETRIES + 2)))
+        if "result" in holder:
+            log.info(
+                "Flights lookup | route=%s->%s | date=%s | cache_hit=False | dedup_hit=True | total_ms=%.1f",
+                orig_code,
+                dest_code,
+                date,
+                round((time.perf_counter() - t_start) * 1000, 1),
+            )
+            return deepcopy(holder["result"])
 
     params = {
         "departureId": orig_code,
@@ -1221,11 +1577,16 @@ def search_flights_live(origin: str, destination: str, date: str = "") -> dict:
         "type": "oneWay",
         "currency": "INR",
     }
-
     headers = {"x-api-key": key, "Accept": "application/json"}
 
     try:
-        resp = _http_get_with_retry(HASDATA_FLIGHTS_URL, headers=headers, params=params, timeout=10.0)
+        resp = _hasdata_get_with_retry(
+            HASDATA_FLIGHTS_URL,
+            headers=headers,
+            params=params,
+            timeout=config.HASDATA_TIMEOUT_S,
+            max_retries=config.HASDATA_MAX_RETRIES,
+        )
         if resp.status_code != 200:
             log.warning("HasData flights returned %s: %s", resp.status_code, resp.text[:200])
             res = {
@@ -1233,10 +1594,12 @@ def search_flights_live(origin: str, destination: str, date: str = "") -> dict:
                 "fetched_at": fetched_at,
                 "origin": orig_code,
                 "destination": dest_code,
+                "date": date,
                 "flights": [],
-                "error": f"HasData API returned status {resp.status_code}",
+                "error": f"Live flight provider returned status {resp.status_code}. Please try again shortly.",
             }
-            _cache_set(cache_key, res)
+            if is_leader:
+                holder["result"] = res
             return res
 
         data = resp.json()
@@ -1307,16 +1670,42 @@ def search_flights_live(origin: str, destination: str, date: str = "") -> dict:
             "total_found": len(normalized_flights),
             "flights": normalized_flights,
         }
-        _cache_set(cache_key, result)
+        _cache_set(cache_key, result, ttl_seconds=config.FLIGHT_CACHE_TTL_S)
+        log.info(
+            "Flights lookup | route=%s->%s | date=%s | cache_hit=False | dedup_hit=False | flights=%d | total_ms=%.1f",
+            orig_code,
+            dest_code,
+            date,
+            len(normalized_flights),
+            round((time.perf_counter() - t_start) * 1000, 1),
+        )
+        if is_leader:
+            holder["result"] = result
         return result
 
     except Exception as exc:
-        log.warning("HasData flights request failed: %s", exc)
-        return {
+        log.warning(
+            "HasData flights request failed | route=%s->%s | date=%s | total_ms=%.1f | err=%s",
+            orig_code,
+            dest_code,
+            date,
+            round((time.perf_counter() - t_start) * 1000, 1),
+            exc,
+        )
+        err_res = {
             "source": "hasdata",
             "fetched_at": fetched_at,
             "origin": orig_code,
             "destination": dest_code,
+            "date": date,
             "flights": [],
-            "error": f"Failed to retrieve flights: {exc}",
+            "error": "Live flight search timed out or is temporarily unavailable. Please try again in a moment.",
         }
+        if is_leader:
+            holder["result"] = err_res
+        return err_res
+    finally:
+        if is_leader:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT_FLIGHTS.pop(cache_key, None)
+            evt.set()

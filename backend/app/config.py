@@ -51,8 +51,17 @@ if _RAW_GEMINI_MODEL == "3.5-flash-lite":
     _RAW_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MODEL = _RAW_GEMINI_MODEL
 MODEL_NAME = GEMINI_MODEL
+GEMINI_FALLBACK_MODEL = (os.getenv("GEMINI_FALLBACK_MODEL") or "gemini-2.5-flash-lite").strip()
+GEMINI_TIMEOUT_S = float(os.getenv("GEMINI_TIMEOUT_S") or 10.0)
+GEMINI_MAX_RETRIES = max(0, int(os.getenv("GEMINI_MAX_RETRIES") or 1))
+CHAT_REQUEST_DEADLINE_S = float(os.getenv("CHAT_REQUEST_DEADLINE_S") or 35.0)
+
 RAILRADAR_API_KEY = os.getenv("RAILRADAR_API_KEY", "")
 HASDATA_API_KEY = os.getenv("HASDATA_API_KEY", "")
+HASDATA_MAX_CONCURRENCY = max(1, int(os.getenv("HASDATA_MAX_CONCURRENCY") or 1))
+HASDATA_TIMEOUT_S = float(os.getenv("HASDATA_TIMEOUT_S") or 25.0)
+HASDATA_MAX_RETRIES = max(0, int(os.getenv("HASDATA_MAX_RETRIES") or 2))
+FLIGHT_CACHE_TTL_S = max(10, int(os.getenv("FLIGHT_CACHE_TTL_S") or 180))
 USE_LIVE_DATA = os.getenv("USE_LIVE_DATA", "false").lower() in ("true", "1", "yes")
 GNANI_API_KEY = os.getenv("GNANI_API_KEY", "")
 GNANI_TTS_VOICE = os.getenv("GNANI_TTS_VOICE", "Shivani")

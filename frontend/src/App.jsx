@@ -118,7 +118,12 @@ export default function App() {
         }
       })
       .catch((err) => {
-        if (!cancelled) toast(err.message || "Could not verify your session.");
+        if (cancelled) return;
+        toast(err.message || "Could not verify your session.");
+        // Clear stale/unverifiable Supabase session so the app doesn't hang on "Loading Waypoint..."
+        supabase?.auth?.signOut().catch(() => {});
+        setSession(null);
+        setAuthUser(null);
       });
     return () => { cancelled = true; };
   }, [session?.access_token, toast]);

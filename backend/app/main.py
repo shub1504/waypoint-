@@ -1062,29 +1062,68 @@ async def booking_switch(booking_id: str, body: SwitchIn, current_mid: str = Dep
     return out
 
 
+def _run_chat_reply_sync(current_mid: str, text: str, history_dicts: list[dict], ext_payload: dict) -> dict:
+    with session_scope() as s:
+        return chat.reply(s, current_mid, text, history=history_dicts, extracted=ext_payload)
+
+
 async def _process_chat_turn(body: ChatIn, current_mid: str, *, raw_only: bool = False) -> dict:
     t0 = time.perf_counter()
-    out = await _process_chat_turn_raw(body, current_mid)
+    deadline = config.CHAT_REQUEST_DEADLINE_S
+    try:
+        out = await asyncio.wait_for(_process_chat_turn_raw(body, current_mid), timeout=deadline)
+    except asyncio.TimeoutError:
+        detected_lang = voice.detect_user_language(body.text, language_hint=body.language)
+        fb = voice._short_fixed_fallback(detected_lang)
+        log.warning("Chat turn timed out after %.1fs | member=%s", deadline, current_mid)
+        return dict(
+            display_text=fb,
+            speech_text=fb,
+            reply=fb,
+            reply_text=fb,
+            details=None,
+            actions=[],
+            suggestions=chat.SUGGESTIONS,
+            engine="timeout",
+            language=detected_lang,
+            reply_language=detected_lang,
+        )
+
     if raw_only:
         return out
     detected_lang = out.get("router_language") or "en-IN"
+    t_writer = time.perf_counter()
 
     if out.get("already_localized") and not out.get("structured_data"):
         display_text = (out.get("reply") or "").strip() or voice._short_fixed_fallback(detected_lang)
         speech_text = voice._sanitize_speech_text(display_text) or voice._short_fixed_fallback(detected_lang)
     else:
-        display_text, speech_text = await voice.write_dual_reply(
-            user_message=body.text,
-            reply_language=detected_lang,
-            structured_data=out.get("structured_data"),
-            fallback_text=out.get("reply", ""),
-            agent_display_text=out.get("reply", "") if out.get("agent_wrote_final") else "",
-        )
+        rem = max(3.0, deadline - (time.perf_counter() - t0))
+        try:
+            display_text, speech_text = await asyncio.wait_for(
+                voice.write_dual_reply(
+                    user_message=body.text,
+                    reply_language=detected_lang,
+                    structured_data=out.get("structured_data"),
+                    fallback_text=out.get("reply", ""),
+                    agent_display_text=out.get("reply", "") if out.get("agent_wrote_final") else "",
+                ),
+                timeout=rem,
+            )
+        except asyncio.TimeoutError:
+            sdata = out.get("structured_data")
+            if isinstance(sdata, dict) and sdata.get("kind") in voice._STRUCTURED_KINDS:
+                display_text = voice.build_structured_display_text(sdata)
+                speech_text = voice.build_structured_speech_fallback(sdata, detected_lang, out.get("reply", ""))
+            else:
+                display_text = (out.get("reply") or "").strip() or voice._short_fixed_fallback(detected_lang)
+                speech_text = voice._sanitize_speech_text(display_text) or voice._short_fixed_fallback(detected_lang)
 
     if voice.looks_like_raw_json(speech_text):
         speech_text = voice._short_fixed_fallback(detected_lang)
 
-    ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+    writer_ms = round((time.perf_counter() - t_writer) * 1000, 1)
+    total_ms = round((time.perf_counter() - t0) * 1000, 1)
     out["display_text"] = display_text
     out["speech_text"] = speech_text
     out["reply"] = display_text
@@ -1092,10 +1131,14 @@ async def _process_chat_turn(body: ChatIn, current_mid: str, *, raw_only: bool =
     out["language"] = detected_lang
     out["reply_language"] = detected_lang
     log.info(
-        "Chat turn | route=%s | reply_language=%s | time_to_first_text_ms=%.1f",
+        "Chat turn done | route=%s | engine=%s | reply_language=%s | router_ms=%.1f | provider_ms=%.1f | writer_ms=%.1f | total_ms=%.1f",
         (out.get("router_output") or {}).get("route"),
+        out.get("engine"),
         detected_lang,
-        ttft_ms,
+        out.get("router_ms", 0.0),
+        out.get("provider_ms", 0.0),
+        writer_ms,
+        total_ms,
     )
     return out
 
@@ -1108,13 +1151,15 @@ async def _process_chat_turn_raw(body: ChatIn, current_mid: str) -> dict:
         m = auth.require_owned(s, Member, current_mid, current_mid)
         member_p = member_dict(m)
 
-    # 1. Router classification for free-form / Hinglish / typos
+    # 1. Router classification (fastpath for exact greetings/chips, Gemini otherwise)
+    t_router = time.perf_counter()
     route_dec = await router.route_chat_message(
         member_id=current_mid,
         text=body.text,
         member_profile=member_p,
         history=history_dicts,
     )
+    router_ms = round((time.perf_counter() - t_router) * 1000, 1)
     router_out = route_dec.model_dump()
     reply_lang = voice.detect_user_language(
         body.text,
@@ -1123,31 +1168,46 @@ async def _process_chat_turn_raw(body: ChatIn, current_mid: str) -> dict:
         router_language=route_dec.reply_language,
     )
 
-    # 2. If router classified as live_search or a limit account_question: compute in code + 1 Gemini writer call
     ext_payload = {**router_out, "reply_language": reply_lang}
+
+    # 2. Deterministic/code-computed path for live_search, smalltalk, out_of_scope,
+    #    and structured account questions (bookings, budget, limit, why, settings).
     is_limit_query = route_dec.route == "account_question" and any(
         w in body.text.lower() for w in ("limit", "लिमिट", "ceiling", "cap", "सीमा", "rebook")
     )
-    if route_dec.route == "live_search" or is_limit_query:
-        with session_scope() as s:
-            aug_text = body.text
-            if route_dec.origin and route_dec.destination:
-                aug_text = f"from {route_dec.origin} to {route_dec.destination} {route_dec.mode or 'transport'} {route_dec.date or ''}"
-            res = chat.reply(s, current_mid, aug_text, history=history_dicts, extracted=ext_payload)
-            return dict(
-                reply=res["reply"],
-                details=res.get("details"),
-                structured_data=res.get("structured_data"),
-                actions=[],
-                suggestions=res.get("suggestions", chat.SUGGESTIONS),
-                engine="live" if route_dec.route == "live_search" else "rules",
-                router_output=router_out,
-                router_language=reply_lang,
-                already_localized=bool(res.get("already_localized")),
-            )
+    det_intent = chat._detect_intent(body.text)
+    is_deterministic_account = (
+        route_dec.route == "account_question"
+        and det_intent in ("bookings", "budget", "limit", "why", "settings")
+    )
+    if (
+        route_dec.route in ("live_search", "smalltalk", "out_of_scope")
+        or is_limit_query
+        or is_deterministic_account
+    ):
+        t_prov = time.perf_counter()
+        aug_text = body.text
+        if route_dec.route == "live_search" and route_dec.origin and route_dec.destination:
+            aug_text = f"from {route_dec.origin} to {route_dec.destination} {route_dec.mode or 'transport'} {route_dec.date or ''}"
+        res = await asyncio.to_thread(_run_chat_reply_sync, current_mid, aug_text, history_dicts, ext_payload)
+        provider_ms = round((time.perf_counter() - t_prov) * 1000, 1)
+        return dict(
+            reply=res["reply"],
+            details=res.get("details"),
+            structured_data=res.get("structured_data"),
+            actions=[],
+            suggestions=res.get("suggestions", chat.SUGGESTIONS),
+            engine="live" if route_dec.route == "live_search" else "rules",
+            router_output=router_out,
+            router_language=reply_lang,
+            already_localized=bool(res.get("already_localized")),
+            router_ms=router_ms,
+            provider_ms=provider_ms,
+        )
 
-    # 3. Full agent for account reasoning, alternatives, trip planning, or proposals
+    # 3. Full agent for open-ended account reasoning, alternatives, trip planning, or proposals
     if chat_agent.available():
+        t_agent = time.perf_counter()
         try:
             out = await chat_agent.ask(current_mid, body.text, history=history_dicts)
             return dict(
@@ -1159,22 +1219,26 @@ async def _process_chat_turn_raw(body: ChatIn, current_mid: str) -> dict:
                 agent_wrote_final=True,
                 router_output=router_out,
                 router_language=reply_lang,
+                router_ms=router_ms,
+                provider_ms=round((time.perf_counter() - t_agent) * 1000, 1),
             )
         except Exception as e:
             log.warning("Agent chat failed, using rules fallback: %s", e)
 
-    with session_scope() as s:
-        res = chat.reply(s, current_mid, body.text, history=history_dicts, extracted=ext_payload)
-        return dict(
-            reply=res["reply"],
-            details=res.get("details"),
-            structured_data=res.get("structured_data"),
-            actions=[],
-            suggestions=res.get("suggestions", chat.SUGGESTIONS),
-            engine=res.get("engine", "rules"),
-            router_output=router_out,
-            router_language=reply_lang,
-        )
+    t_prov = time.perf_counter()
+    res = await asyncio.to_thread(_run_chat_reply_sync, current_mid, body.text, history_dicts, ext_payload)
+    return dict(
+        reply=res["reply"],
+        details=res.get("details"),
+        structured_data=res.get("structured_data"),
+        actions=[],
+        suggestions=res.get("suggestions", chat.SUGGESTIONS),
+        engine=res.get("engine", "rules"),
+        router_output=router_out,
+        router_language=reply_lang,
+        router_ms=router_ms,
+        provider_ms=round((time.perf_counter() - t_prov) * 1000, 1),
+    )
 
 
 @app.post("/api/chat", dependencies=[Depends(ratelimit.rate_limit("chat", 20, 60))])
@@ -1195,7 +1259,10 @@ async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_memb
         ttft_logged = False
         yield 'event: progress\ndata: {"name": "Waypoint is thinking..."}\n\n'
         try:
-            raw = await _process_chat_turn(body, current_mid, raw_only=True)
+            raw = await asyncio.wait_for(
+                _process_chat_turn(body, current_mid, raw_only=True),
+                timeout=config.CHAT_REQUEST_DEADLINE_S,
+            )
             detected_lang = raw.get("router_language") or "en-IN"
             actions = raw.get("actions", [])
             details = raw.get("details")
@@ -1207,25 +1274,53 @@ async def chat_stream(body: ChatIn, current_mid: str = Depends(auth.current_memb
             if isinstance(sdata, dict) and sdata.get("kind") in voice._STRUCTURED_KINDS:
                 early_disp = voice.build_structured_display_text(sdata)
                 if early_disp:
+                    ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    ttft_logged = True
+                    log.info("Stream TTFT (table) | ttft_ms=%.1f | lang=%s", ttft_ms, detected_lang)
                     yield f'event: display\ndata: {json.dumps({"display_text": early_disp, "details": details})}\n\n'
+                    yield 'event: progress\ndata: {"name": "Writing summary..."}\n\n'
 
+            t_writer = time.perf_counter()
             if raw.get("already_localized") and not sdata:
                 display_text = (raw.get("reply") or "").strip() or voice._short_fixed_fallback(detected_lang)
                 speech_text = voice._sanitize_speech_text(display_text) or voice._short_fixed_fallback(detected_lang)
             else:
-                display_text, speech_text = await voice.write_dual_reply(
-                    user_message=body.text,
-                    reply_language=detected_lang,
-                    structured_data=sdata,
-                    fallback_text=raw.get("reply", ""),
-                    agent_display_text=raw.get("reply", "") if raw.get("agent_wrote_final") else "",
+                rem = max(3.0, config.CHAT_REQUEST_DEADLINE_S - (time.perf_counter() - t0))
+                display_text, speech_text = await asyncio.wait_for(
+                    voice.write_dual_reply(
+                        user_message=body.text,
+                        reply_language=detected_lang,
+                        structured_data=sdata,
+                        fallback_text=raw.get("reply", ""),
+                        agent_display_text=raw.get("reply", "") if raw.get("agent_wrote_final") else "",
+                    ),
+                    timeout=rem,
                 )
 
             if voice.looks_like_raw_json(speech_text):
                 speech_text = voice._short_fixed_fallback(detected_lang)
 
-            ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
-            log.info("Stream TTFT | time_to_first_text_ms=%.1f | reply_language=%s", ttft_ms, detected_lang)
+            writer_ms = round((time.perf_counter() - t_writer) * 1000, 1)
+            total_ms = round((time.perf_counter() - t0) * 1000, 1)
+            if not ttft_logged:
+                log.info(
+                    "Stream TTFT | ttft_ms=%.1f | router_ms=%.1f | provider_ms=%.1f | writer_ms=%.1f | total_ms=%.1f | lang=%s",
+                    total_ms,
+                    raw.get("router_ms", 0.0),
+                    raw.get("provider_ms", 0.0),
+                    writer_ms,
+                    total_ms,
+                    detected_lang,
+                )
+            else:
+                log.info(
+                    "Stream done | router_ms=%.1f | provider_ms=%.1f | writer_ms=%.1f | total_ms=%.1f | lang=%s",
+                    raw.get("router_ms", 0.0),
+                    raw.get("provider_ms", 0.0),
+                    writer_ms,
+                    total_ms,
+                    detected_lang,
+                )
             yield f'event: token\ndata: {{"content": {json.dumps(speech_text)}}}\n\n'
 
             complete_payload = {
