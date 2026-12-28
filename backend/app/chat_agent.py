@@ -365,19 +365,15 @@ async def _ask_genai_fallback(
     raw_user_text: str = "",
     reply_language: str | None = None,
 ) -> dict:
+    import time
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
     from langchain_core.tools import tool as lc_tool
-    from langchain_google_genai import ChatGoogleGenerativeAI
+    from app import llm_client
 
+    t_agent = time.perf_counter()
     ctx = SimpleNamespace(state={"member_id": member_id})
     sys_instruction = instruction(ctx)
-    llm = ChatGoogleGenerativeAI(
-        model=model_name or config.GEMINI_MODEL,
-        google_api_key=config.GEMINI_API_KEY,
-        thinking_config={"thinking_level": "MINIMAL"},
-        max_retries=0,
-        timeout=15.0,
-    )
+    primary_model = model_name or config.GEMINI_MODEL
 
     tool_map = {}
     langchain_tools = []
@@ -401,40 +397,33 @@ async def _ask_genai_fallback(
         tool_map[t_name] = wrapped
         langchain_tools.append(lc_tool(wrapped))
 
-    llm_with_tools = llm.bind_tools(langchain_tools)
-
-    history = _GENAI_HISTORY.setdefault(member_id, [])
-    if not history and history_context:
-        for h in history_context[-6:]:
-            t = h.get("text", "")
-            if not t:
-                continue
-            if h.get("from") in ("me", "user"):
-                history.append(HumanMessage(content=t))
-            elif h.get("from") in ("bot", "assistant"):
-                history.append(AIMessage(content=t))
-
-    if len(history) > 10:
-        history[:] = history[-10:]
-
-    history.append(HumanMessage(content=text))
-    messages = [SystemMessage(content=sys_instruction)] + list(history)
-
     _PENDING[member_id] = []
     _TURN_BOOKINGS.pop(member_id, None)
+    tool_rounds = 0
     for _ in range(4):
-        ai_msg = await llm_with_tools.ainvoke(messages)
+        ai_msg = await llm_client.invoke_with_fallback(
+            lambda m: llm_client.get_chat_llm(m).bind_tools(langchain_tools).ainvoke(messages),
+            primary_model=primary_model,
+            operation="chat_agent_step",
+        )
         messages.append(ai_msg)
         if not getattr(ai_msg, "tool_calls", None):
             history.append(ai_msg)
             reply = voice._sanitize_plain_reply(_clean_content(ai_msg.content))
             details = _build_turn_booking_details(member_id)
+            log.info(
+                "ChatAgent done | member=%s | tool_rounds=%d | agent_ms=%.1f",
+                member_id,
+                tool_rounds,
+                round((time.perf_counter() - t_agent) * 1000, 1),
+            )
             return dict(
                 reply=reply or voice._short_fixed_fallback(reply_language or "en-IN"),
                 details=details,
                 actions=_PENDING.pop(member_id, []),
             )
 
+        tool_rounds += 1
         for tc in ai_msg.tool_calls:
             fn_name = tc.get("name")
             fn_args = tc.get("args", {})
@@ -450,10 +439,20 @@ async def _ask_genai_fallback(
             messages.append(ToolMessage(content=json.dumps(res, default=str), tool_call_id=call_id))
 
     # Tool loop exhausted: invoke once without tools so we never return a raw ToolMessage JSON
-    final_msg = await llm.ainvoke(messages)
+    final_msg = await llm_client.invoke_with_fallback(
+        lambda m: llm_client.get_chat_llm(m).ainvoke(messages),
+        primary_model=primary_model,
+        operation="chat_agent_final",
+    )
     history.append(final_msg)
     reply = voice._sanitize_plain_reply(_clean_content(final_msg.content))
     details = _build_turn_booking_details(member_id)
+    log.info(
+        "ChatAgent done (final) | member=%s | tool_rounds=%d | agent_ms=%.1f",
+        member_id,
+        tool_rounds,
+        round((time.perf_counter() - t_agent) * 1000, 1),
+    )
     return dict(
         reply=reply or voice._short_fixed_fallback(reply_language or "en-IN"),
         details=details,

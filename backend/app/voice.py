@@ -90,6 +90,52 @@ CODE_TO_CITY: dict[str, str] = {
     "PNBE": "Patna",
     "NAG": "Nagpur",
     "NGP": "Nagpur",
+    "GZB": "Ghaziabad",
+    "GGN": "Gurugram",
+    "FDB": "Faridabad",
+    "SRE": "Saharanpur",
+    "MB": "Moradabad",
+    "BE": "Bareilly",
+    "FD": "Ayodhya",
+    "AY": "Ayodhya",
+    "BSBS": "Varanasi",
+    "MUV": "Varanasi",
+    "VGLJ": "Jhansi",
+    "RKSH": "Rishikesh",
+    "KGM": "Kathgodam",
+    "ET": "Itarsi",
+    "KTE": "Katni",
+    "RTM": "Ratlam",
+    "NED": "Nanded",
+    "AWB": "Aurangabad",
+    "SUR": "Solapur",
+    "SNSI": "Shirdi",
+    "KOP": "Kolhapur",
+    "VAPI": "Vapi",
+    "DWK": "Dwarka",
+    "VRL": "Somnath",
+    "RNC": "Ranchi",
+    "ROU": "Rourkela",
+    "KGP": "Kharagpur",
+    "BGP": "Bhagalpur",
+    "MFP": "Muzaffarpur",
+    "DBG": "Darbhanga",
+    "DBRG": "Dibrugarh",
+    "AGTL": "Agartala",
+    "TPTY": "Tirupati",
+    "GNT": "Guntur",
+    "RJY": "Rajahmundry",
+    "WL": "Warangal",
+    "KPD": "Vellore",
+    "SA": "Salem",
+    "ED": "Erode",
+    "CAPE": "Kanyakumari",
+    "RMM": "Rameswaram",
+    "TCR": "Thrissur",
+    "QLN": "Kollam",
+    "CAN": "Kannur",
+    "UD": "Udupi",
+    "BGM": "Belagavi",
 }
 
 _COST_QUERY_WORDS = {
@@ -1077,6 +1123,56 @@ def _parse_json_object(raw: str) -> dict | None:
     return None
 
 
+def _extract_lc_text(resp: Any) -> str:
+    """Extract plain text from LangChain AIMessage/chunk, google.genai response, or content blocks."""
+    if resp is None:
+        return ""
+    if isinstance(resp, str):
+        return resp.strip()
+
+    raw_content = getattr(resp, "content", None)
+    if raw_content is None:
+        # google.genai GenerateContentResponse or simple .text object
+        txt = getattr(resp, "text", None)
+        if isinstance(txt, str) and txt.strip():
+            return txt.strip()
+        candidates = getattr(resp, "candidates", None)
+        if isinstance(candidates, list) and candidates:
+            parts = getattr(getattr(candidates[0], "content", None), "parts", None)
+            if isinstance(parts, list):
+                raw_content = parts
+    if raw_content is None:
+        return ""
+    if isinstance(raw_content, str):
+        return raw_content.strip()
+    if isinstance(raw_content, list):
+        chunks: list[str] = []
+        for p in raw_content:
+            if isinstance(p, str):
+                chunks.append(p)
+            elif isinstance(p, dict):
+                if p.get("type") in (None, "text"):
+                    chunks.append(str(p.get("text") or ""))
+            else:
+                ptxt = getattr(p, "text", None)
+                if isinstance(ptxt, str):
+                    chunks.append(ptxt)
+                elif isinstance(p, object):
+                    chunks.append(str(p))
+        return "".join(chunks).strip()
+    return str(raw_content).strip()
+
+
+def _is_short_plain_reply(text: str) -> bool:
+    """True when an agent reply is already concise enough for TTS without an extra LLM call."""
+    if not text or len(text) > 420:
+        return False
+    if "|" in text or "###" in text or "```" in text:
+        return False
+    sentences = [s for s in re.split(r"[.!?।]+", text.strip()) if s.strip()]
+    return len(sentences) <= 4
+
+
 async def write_dual_reply(
     user_message: str,
     reply_language: str,
@@ -1085,6 +1181,8 @@ async def write_dual_reply(
     agent_display_text: str = "",
 ) -> tuple[str, str]:
     """Single Gemini call producing (display_text, speech_text) for any query type."""
+    from app import llm_client
+
     sdata = structured_data or {}
     enriched = enrich_with_city_names(sdata)
     has_table = isinstance(enriched, dict) and enriched.get("kind") in _STRUCTURED_KINDS
@@ -1095,33 +1193,30 @@ async def write_dual_reply(
         if looks_like_raw_json(display_out):
             fb = _short_fixed_fallback(reply_language)
             return fb, fb
-        if not config.GEMINI_API_KEY:
+        # Fast path: if agent already produced 1-4 concise sentences, skip extra LLM call
+        if not config.GEMINI_API_KEY or _is_short_plain_reply(display_out):
             return display_out, _sanitize_speech_text(display_out) or _short_fixed_fallback(reply_language)
         try:
             from langchain_core.messages import HumanMessage, SystemMessage
-            from langchain_google_genai import ChatGoogleGenerativeAI
 
-            llm = ChatGoogleGenerativeAI(
-                model=config.GEMINI_MODEL,
-                google_api_key=config.GEMINI_API_KEY,
-                thinking_config={"thinking_level": "MINIMAL"},
-                max_retries=0,
-                timeout=15.0,
-            )
             sys_p = (
                 f"Summarize this travel assistant reply into 2-4 everyday spoken sentences in "
                 f"{'Hinglish' if reply_language == 'hi-en' else SUPPORTED_LANGUAGES.get(reply_language, 'English')}. "
                 "Keep train, flight, departure, delay, booking in English. Convert codes to city names. "
                 "No booking IDs, no markdown, no JSON. State the answer directly."
             )
-            resp = await llm.ainvoke([
+            msgs = [
                 SystemMessage(content=sys_p),
                 HumanMessage(content=f"User message: {user_message}\nReply: {display_out}"),
-            ])
+            ]
+            resp = await llm_client.invoke_with_fallback(
+                lambda m: llm_client.get_chat_llm(m).ainvoke(msgs),
+                operation="agent_speech_summary",
+            )
             sp = _sanitize_speech_text(_extract_lc_text(resp))
             return display_out, sp or _sanitize_speech_text(display_out) or _short_fixed_fallback(reply_language)
         except Exception as exc:
-            log.warning("Agent speech summary failed, using sanitized fallback: %s", exc)
+            log.warning("Agent speech summary failed, using sanitized fallback: %s", llm_client.sanitize_log_error(exc))
             return display_out, _sanitize_speech_text(display_out) or _short_fixed_fallback(reply_language)
 
     if not config.GEMINI_API_KEY:
@@ -1134,23 +1229,19 @@ async def write_dual_reply(
 
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
-        from langchain_google_genai import ChatGoogleGenerativeAI
 
-        llm = ChatGoogleGenerativeAI(
-            model=config.GEMINI_MODEL,
-            google_api_key=config.GEMINI_API_KEY,
-            thinking_config={"thinking_level": "MINIMAL"},
-            max_retries=0,
-            timeout=15.0,
-        )
         prompt = (
             f"User message: {user_message}\n"
             f"Data: {json.dumps(enriched, ensure_ascii=False, default=str)}"
         )
-        resp = await llm.ainvoke([
+        msgs = [
             SystemMessage(content=_dual_writer_system_prompt(reply_language, has_table)),
             HumanMessage(content=prompt),
-        ])
+        ]
+        resp = await llm_client.invoke_with_fallback(
+            lambda m: llm_client.get_chat_llm(m).ainvoke(msgs),
+            operation="dual_writer",
+        )
         parsed = _parse_json_object(_extract_lc_text(resp))
         if parsed:
             sp = _sanitize_speech_text(str(parsed.get("speech_text") or ""))
@@ -1161,7 +1252,7 @@ async def write_dual_reply(
             disp = str(parsed.get("display_text") or "").strip() or (fallback_text or "").strip()
             return disp or _short_fixed_fallback(reply_language), sp or _sanitize_speech_text(disp) or _short_fixed_fallback(reply_language)
     except Exception as exc:
-        log.warning("Dual Gemini writer failed, using deterministic fallback: %s", exc)
+        log.warning("Dual Gemini writer failed, using deterministic fallback: %s", llm_client.sanitize_log_error(exc))
 
     if has_table:
         return table_md, build_structured_speech_fallback(enriched, reply_language, fallback_text)
@@ -1187,13 +1278,28 @@ async def write_final_reply(
     return speech
 
 
+def _writer_system_prompt(reply_language: str) -> str:
+    lang_label = (
+        "Hinglish (Hindi words written in Latin/English letters)"
+        if reply_language == "hi-en"
+        else SUPPORTED_LANGUAGES.get(reply_language, "English")
+    )
+    return (
+        f"You are Waypoint, a helpful Indian travel concierge. Reply in {lang_label}.\n"
+        "Output 2 to 4 short everyday spoken sentences. Keep train, flight, departure, delay, booking in English.\n"
+        "Convert station/airport codes to city names. No markdown, no booking IDs, no JSON. State the answer directly."
+    )
+
+
 async def stream_final_reply(
     user_message: str,
     reply_language: str,
     structured_data: dict,
     fallback_text: str = "",
 ):
-    """Async generator yielding text chunks from Gemini (falls back cleanly if offline/error)."""
+    """Async generator yielding text chunks from Gemini (with fallback model and offline fallback)."""
+    from app import llm_client
+
     enriched = enrich_with_city_names(structured_data or {})
 
     if not config.GEMINI_API_KEY:
@@ -1201,35 +1307,42 @@ async def stream_final_reply(
         yield text
         return
 
-    try:
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain_core.messages import HumanMessage, SystemMessage
 
-        llm = ChatGoogleGenerativeAI(
-            model=config.GEMINI_MODEL,
-            google_api_key=config.GEMINI_API_KEY,
-            thinking_config={"thinking_level": "MINIMAL"},
-            max_retries=0,
-            timeout=15.0,
-        )
-        prompt = (
-            f"User message: {user_message}\n"
-            f"Structured data: {json.dumps(enriched, ensure_ascii=False, default=str)}"
-        )
+    prompt = (
+        f"User message: {user_message}\n"
+        f"Structured data: {json.dumps(enriched, ensure_ascii=False, default=str)}"
+    )
+    msgs = [
+        SystemMessage(content=_writer_system_prompt(reply_language)),
+        HumanMessage(content=prompt),
+    ]
+    models = [config.GEMINI_MODEL]
+    if config.GEMINI_FALLBACK_MODEL and config.GEMINI_FALLBACK_MODEL != config.GEMINI_MODEL:
+        models.append(config.GEMINI_FALLBACK_MODEL)
+
+    for idx, model_name in enumerate(models):
         emitted = False
-        async for chunk in llm.astream([
-            SystemMessage(content=_writer_system_prompt(reply_language)),
-            HumanMessage(content=prompt),
-        ]):
-            piece = _extract_lc_text(chunk)
-            if piece:
-                emitted = True
-                yield piece
-        if not emitted:
-            yield _sanitize_plain_reply(fallback_text) or _short_fixed_fallback(reply_language)
-    except Exception as exc:
-        log.warning("Streaming Gemini writer failed, using fixed fallback: %s", exc)
-        yield _sanitize_plain_reply(fallback_text) or _short_fixed_fallback(reply_language)
+        try:
+            llm = llm_client.get_chat_llm(model_name)
+            async for chunk in llm.astream(msgs):
+                piece = _extract_lc_text(chunk)
+                if piece:
+                    emitted = True
+                    yield piece
+            if emitted:
+                return
+        except Exception as exc:
+            log.warning(
+                "Streaming Gemini writer failed (model=%s, fallback=%s): %s",
+                model_name,
+                idx > 0,
+                llm_client.sanitize_log_error(exc),
+            )
+            if emitted or llm_client.is_permanent_auth_error(exc) or not llm_client.is_transient_gemini_error(exc):
+                break
+
+    yield _sanitize_plain_reply(fallback_text) or _short_fixed_fallback(reply_language)
 
 
 async def _pace_gnani_tts() -> None:

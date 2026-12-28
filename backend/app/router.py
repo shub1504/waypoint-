@@ -172,26 +172,47 @@ def heuristic_route(text: str) -> RouteDecision:
     return RouteDecision(route="account_question", reason="Default account assistant")
 
 
+_FASTPATH_ACCOUNT = frozenset({
+    "how much budget is left?",
+    "how much budget is left",
+    "what is my auto-rebook limit?",
+    "what is my auto-rebook limit",
+    "why did you pick that?",
+    "why did you pick that",
+    "show my bookings",
+    "show my bookings.",
+})
+_FASTPATH_SMALLTALK = frozenset({"hi", "hello", "hey", "thanks", "thank you"})
+
+
 def is_fastpath(text: str) -> Optional[RouteDecision]:
-    """Deprecated pre-router check retained only for compatibility; returns None so raw text reaches the router."""
+    """<1ms fastpath for exact English greetings and UI suggestion chips."""
+    t = (text or "").strip().lower()
+    if t in _FASTPATH_SMALLTALK:
+        return RouteDecision(route="smalltalk", reply_language="en-IN", reason="Fastpath greeting")
+    if t in _FASTPATH_ACCOUNT:
+        return RouteDecision(route="account_question", reply_language="en-IN", reason="Fastpath suggestion chip")
     return None
 
 
-_router_llm = None
+_router_llm_cache: dict[str, Any] = {}
+
 
 def reset_router():
-    global _router_llm
-    _router_llm = None
+    _router_llm_cache.clear()
 
-def _get_router_llm():
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    return ChatGoogleGenerativeAI(
-        model=config.GEMINI_MODEL,
-        google_api_key=config.GEMINI_API_KEY,
-        thinking_config={"thinking_level": "MINIMAL"},
-        max_retries=0,
-        timeout=15.0,
-    ).with_structured_output(RouteDecision)
+
+def _get_router_llm(model_name: str | None = None):
+    from app import llm_client
+
+    m = (model_name or config.GEMINI_MODEL).strip()
+    cached = _router_llm_cache.get(m)
+    if cached is not None:
+        return cached
+    structured = llm_client.get_chat_llm(m).with_structured_output(RouteDecision)
+    _router_llm_cache[m] = structured
+    return structured
+
 
 async def route_chat_message(
     member_id: str,
@@ -200,8 +221,28 @@ async def route_chat_message(
     history: Optional[List[Dict[str, Any]]] = None,
 ) -> RouteDecision:
     """Classify raw user message in any language using Gemini structured output, or heuristic fallback."""
+    import time
+    from app import llm_client
+
+    t0 = time.perf_counter()
+    fast = is_fastpath(text)
+    if fast is not None:
+        log.info(
+            "Router fastpath | route=%s | lang=%s | router_ms=%.1f",
+            fast.route,
+            fast.reply_language,
+            round((time.perf_counter() - t0) * 1000, 1),
+        )
+        return fast
+
     if not config.GEMINI_API_KEY:
-        return heuristic_route(text)
+        dec = heuristic_route(text)
+        log.info(
+            "Router heuristic (no key) | route=%s | router_ms=%.1f",
+            dec.route,
+            round((time.perf_counter() - t0) * 1000, 1),
+        )
+        return dec
 
     try:
         from langchain_core.messages import HumanMessage
@@ -230,15 +271,28 @@ async def route_chat_message(
             f"User input to classify: {text}"
         )
 
-        llm = _get_router_llm()
-        decision: RouteDecision = await llm.ainvoke([HumanMessage(content=full_prompt)])
+        decision: RouteDecision = await llm_client.invoke_with_fallback(
+            lambda m: _get_router_llm(m).ainvoke([HumanMessage(content=full_prompt)]),
+            operation="router",
+        )
         if decision and decision.route:
             decision.date = _normalize_date_yyyy_mm_dd(decision.date)
             if decision.train_number:
                 m_num = re.search(r"\d{5}", _ascii_digits(decision.train_number) or "")
                 decision.train_number = m_num.group(0) if m_num else None
+            log.info(
+                "Router LLM done | route=%s | lang=%s | mode=%s | router_ms=%.1f",
+                decision.route,
+                decision.reply_language,
+                decision.mode,
+                round((time.perf_counter() - t0) * 1000, 1),
+            )
             return decision
     except Exception as exc:
-        log.warning("Gemini router call failed, falling back to heuristic: %s", exc)
+        log.warning(
+            "Gemini router call failed, falling back to heuristic | router_ms=%.1f | err=%s",
+            round((time.perf_counter() - t0) * 1000, 1),
+            llm_client.sanitize_log_error(exc),
+        )
 
     return heuristic_route(text)
